@@ -4,9 +4,10 @@ const path = require('node:path');
 const root = path.resolve(__dirname, '../../..');
 const user = { id: 42, email: 'synthetic@example.test', role: 'staff' };
 
-async function setup(context) {
+async function setup(context, { permissions = [] } = {}) {
   let rejected = false;
-  const session = { ...user, sessionId: 'synthetic-session',
+  const sessionUser = { ...user, permissions };
+  const session = { ...sessionUser, sessionId: 'synthetic-session',
     idleExpiresAt: new Date(Date.now() + 20 * 60000).toISOString(),
     sessionExpiresAt: new Date(Date.now() + 8 * 3600000).toISOString() };
   await context.addInitScript(value => {
@@ -22,7 +23,7 @@ async function setup(context) {
       if (url.pathname === '/api/auth/login') rejected = false;
       if (url.pathname.startsWith('/api/auth/')) return route.fulfill({
         status: rejected ? 401 : 200,
-        json: rejected ? { code: 'SESSION_ENDED' } : { ...session, user, serverTime: new Date().toISOString() },
+        json: rejected ? { code: 'SESSION_ENDED' } : { ...session, user: sessionUser, serverTime: new Date().toISOString() },
       });
       return route.fulfill({ json: [] });
     }
@@ -30,8 +31,57 @@ async function setup(context) {
     if (!file.startsWith(root + path.sep) || !fs.existsSync(file)) return route.fulfill({ status: 404 });
     return route.fulfill({ path: file });
   });
-  return { reject: () => { rejected = true; } };
+  return {
+    reject: () => { rejected = true; },
+    setPermissions: permissions => { sessionUser.permissions = permissions; }
+  };
 }
+
+test('staff can view the initial condition with its specific permission and keeps the session after revocation', async ({ page, context }) => {
+  const session = await setup(context, { permissions: ['clinical:write'] });
+  const patient = { id: 42, firstName: 'Test', lastName: 'Pacijent' };
+  let initialConditionReads = 0;
+  const otherClinicalReads = [];
+  let denied = false;
+  await page.route('**/api/patients', route => route.fulfill({ json: [patient] }));
+  await page.route(/\/api\/patients\/42\/(clinical-chart|tooth-states)$/, route => {
+    otherClinicalReads.push(route.request().url());
+    return route.fulfill({ status: 403, json: { error: 'Permission required' } });
+  });
+  await page.route('**/api/patients/42/initial-condition', route => {
+    initialConditionReads++;
+    return denied
+      ? route.fulfill({ status: 403, json: { error: 'Permission required' } })
+      : route.fulfill({ json: [{ toothNumber: '11', notes: 'Sintetičko stanje' }] });
+  });
+
+  await page.goto('/src/pages/new-entry.html?patientId=42');
+  await expect(page.locator('#patient-name')).toHaveValue('Test Pacijent');
+  const button = page.getByRole('button', { name: 'Zatečeno stanje', exact: true });
+  const accessNote = page.locator('#initial-condition-access-note');
+  const summary = page.locator('#initial-condition-summary');
+  await expect(button).toBeDisabled();
+  await expect(accessNote).toHaveText('Nemate dozvolu za pregled zatečenog stanja.');
+  await expect(accessNote).toBeVisible();
+  expect(initialConditionReads).toBe(0);
+
+  session.setPermissions(['patients:read', 'records:write', 'initial-condition:read']);
+  await page.evaluate(() => window.DrRosaApi.verifySession());
+  await expect(button).toBeEnabled();
+  await expect(accessNote).toBeHidden();
+  await button.click();
+  await expect(summary).toContainText('Sintetičko stanje');
+
+  session.setPermissions([]);
+  denied = true;
+  await button.click();
+  await expect(page.locator('#save-status')).toHaveText('Nemate dozvolu za pregled zatečenog stanja.');
+  await expect(summary).toBeEmpty();
+  await expect(button).toBeDisabled();
+  await expect(page).toHaveURL(/new-entry\.html/);
+  expect(initialConditionReads).toBe(2);
+  expect(otherClinicalReads).toEqual([]);
+});
 
 test('idle deadline warns then opens standard login, discards draft and allows login', async ({ page, context }) => {
   await setup(context);

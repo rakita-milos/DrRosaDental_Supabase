@@ -33,6 +33,7 @@ Pravila:
 - `CORS_ORIGIN` mora biti tacna HTTPS adresa frontenda.
 - `TRUST_PROXY` mora odgovarati reverse proxy topologiji.
 - `UPLOAD_DIR`, `SCANNER_IMPORT_DIR` i `STAFF_DEFAULT_PERMISSIONS` su obavezni u produkciji.
+- Podrazumevani `staff` nalozi sa dozvolama `patients:read` i `records:write` dobijaju i `initial-condition:read` za pregled zatečenog stanja. Za nalog sa posebno podešenim dozvolama, `initial-condition:read` se može dodati u direktorskom panelu.
 
 ## 2. Instaliraj dependency-je
 

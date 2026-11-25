@@ -75,6 +75,15 @@ function createPostgresClinicalRepository(pool) {
     clinicalChartByPatient(patientId) {
       return queryMany(pool, 'SELECT * FROM clinical_chart_entries WHERE patient_id = ? ORDER BY tooth_number, phase, created_at DESC', [patientId]);
     },
+    initialConditionByPatient(patientId) {
+      return queryMany(pool, `SELECT tooth_number, notes FROM clinical_chart_entries
+        WHERE patient_id = ? AND (
+          entry_type = 'initial_condition'
+          OR procedure_code IN ('Zateceno stanje', 'Zatečeno stanje')
+          OR diagnosis IN ('Zateceno stanje', 'Zatečeno stanje')
+        )
+        ORDER BY tooth_number, phase, created_at DESC`, [patientId]);
+    },
     findClinicalChart(id) {
       return queryOne(pool, 'SELECT * FROM clinical_chart_entries WHERE id = ?', [id]);
     },

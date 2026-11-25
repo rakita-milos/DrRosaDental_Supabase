@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Novi unos | Dr Rosa</title>
-  <link rel="stylesheet" href="../styles/styles.css?v=billing-retry-20261021" />
+  <link rel="stylesheet" href="../styles/styles.css?v=initial-condition-20261125" />
 </head>
 <body>
   <div class="app-shell">
@@ -81,8 +81,9 @@
             <p class="eyebrow">Rad i postupak</p>
             <h2>Mapa zuba i tretmani</h2>
           </div>
-          <button class="secondary-btn" id="show-initial-condition" type="button">Zateceno stanje</button>
+          <button class="secondary-btn" id="show-initial-condition" type="button" disabled>Zatečeno stanje</button>
         </div>
+        <p id="initial-condition-access-note" class="muted-text" role="status" hidden>Nemate dozvolu za pregled zatečenog stanja.</p>
 
         <div id="entry-tooth-map"></div>
         <div id="dentition-switch-notice" class="form-alert" role="status" hidden>
@@ -338,14 +339,13 @@
   </div>
 
   <script src="../scripts/security-utils.js?v=required-trim-20260818"></script>
-    <script src="../scripts/api.js?v=billing-retry-20261021"></script>
+    <script src="../scripts/api.js?v=initial-condition-20261125"></script>
   <script src="../scripts/date-utils.js?v=manual-date-20260724"></script>
   <script src="../scripts/currency-utils.js"></script>
   <script src="../scripts/procedure-catalog.js"></script>
   <script src="../scripts/dental-notation.js?v=primary-teeth-refactor-20261009"></script>
   <script src="../scripts/tooth-map.js?v=primary-teeth-refactor-20261009"></script>
-  <script src="../scripts/tooth-condition-editor.js?v=primary-teeth-refactor-20261009"></script>
   <script src="../scripts/treatment-history.js?v=primary-teeth-refactor-20261009"></script>
-  <script src="../scripts/new-entry.js?v=billing-retry-20261023"></script>
+  <script src="../scripts/new-entry.js?v=initial-condition-20261125"></script>
 </body>
 </html>

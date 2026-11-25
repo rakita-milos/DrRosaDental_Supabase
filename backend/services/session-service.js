@@ -8,7 +8,7 @@ function hashToken(token) {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
 
-function createSessionService({ repository, signAccessToken, refreshKey,
+function createSessionService({ repository, signAccessToken, refreshKey, resolvePermissions = () => [],
   idleTimeoutMs = 20 * 60 * 1000, absoluteTimeoutMs = 8 * 60 * 60 * 1000,
   refreshGraceMs = 30000, now = Date.now }) {
   function assertActive(row) {
@@ -34,7 +34,7 @@ function createSessionService({ repository, signAccessToken, refreshKey,
       serverTime: new Date(now()).toISOString(),
       idleTimeoutMs,
       user: { id: row.user_id, email: row.email, name: row.name, role: row.role,
-        twoFactorEnabled: Boolean(row.two_factor_enabled) }
+        twoFactorEnabled: Boolean(row.two_factor_enabled), permissions: resolvePermissions(row) }
     };
   }
 
@@ -50,7 +50,7 @@ function createSessionService({ repository, signAccessToken, refreshKey,
       const row = await repository.createSession({ userId: user.id, tokenHash: hashToken(token),
         ...metadata, expiresAt: new Date(now() + absoluteTimeoutMs).toISOString() });
       Object.assign(row, { email: user.email, name: user.name, role: user.role,
-        two_factor_enabled: user.two_factor_enabled });
+        two_factor_enabled: user.two_factor_enabled, permissions_json: user.permissions_json });
       return issue(row, token);
     },
     async verify(sessionId, userId) {

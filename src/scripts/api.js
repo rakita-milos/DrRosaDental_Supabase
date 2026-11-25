@@ -37,6 +37,7 @@
     localStorage.setItem("drrosa-session", JSON.stringify(session));
     syncDirectorNavigation(session);
     rescheduleLifecycle();
+    window.dispatchEvent?.(new Event('drrosa-session-changed'));
   }
 
   function clearSession() {
@@ -46,6 +47,7 @@
     localStorage.removeItem("drrosa-session");
     clearReferenceCache();
     syncDirectorNavigation(null);
+    window.dispatchEvent?.(new Event('drrosa-session-changed'));
   }
 
   function apiError(message, status, code) {
@@ -275,7 +277,7 @@
     const before = getSession();
     if (!before) return;
     const data = await request('/auth/activity', { method: 'POST' });
-    if (getSession()?.sessionId === before.sessionId) setSession({ ...data, user: before });
+    if (getSession()?.sessionId === before.sessionId) setSession({ ...data, user: data.user || before });
   }
 
   function initializeSessionLifecycle() {
@@ -345,7 +347,10 @@
         : 'Prijava uskoro ističe zbog neaktivnosti. Nastavite rad da produžite sesiju.';
     }
     window.addEventListener('storage', event => {
-      if (event.key === 'drrosa-session') rescheduleLifecycle();
+      if (event.key === 'drrosa-session') {
+        rescheduleLifecycle();
+        window.dispatchEvent(new Event('drrosa-session-changed'));
+      }
       if (event.key === 'drrosa-logout-pending' && event.newValue && localStorage.getItem('drrosa-logout-pending')) endSession('signed-out');
       if (event.key === 'drrosa-auth-event' && event.newValue && !getSession()) endSession('signed-out');
     });
@@ -729,6 +734,10 @@
 
   async function getClinicalChart(patientId) {
     return request(`/patients/${patientId}/clinical-chart`);
+  }
+
+  async function getInitialCondition(patientId) {
+    return request(`/patients/${patientId}/initial-condition`);
   }
 
   async function getToothStates(patientId) {
@@ -1268,6 +1277,7 @@
     getPerioCharts,
     createPerioChart,
     getClinicalChart,
+    getInitialCondition,
     getToothStates,
     addToothStates,
     createClinicalChartEntry,

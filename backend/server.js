@@ -333,6 +333,7 @@ if (!Number.isFinite(SESSION_IDLE_MS) || !Number.isFinite(SESSION_ABSOLUTE_MS) |
 const sessionService = createSessionService({
   repository: authSessions, refreshKey: JWT_SECRET,
   idleTimeoutMs: SESSION_IDLE_MS, absoluteTimeoutMs: SESSION_ABSOLUTE_MS,
+  resolvePermissions: permissionsForUser,
   signAccessToken: row => createAccessToken({ id: row.user_id, email: row.email, name: row.name, role: row.role }, String(row.id))
 });
 const LOCKOUT_ATTEMPTS = Number(process.env.LOCKOUT_ATTEMPTS || 5);
@@ -650,10 +651,22 @@ function requireDirector(req, res, next) {
   next();
 }
 
-function requirePermission(permission) {
+function requirePermission(permission, { logDenial = false, alsoAccept } = {}) {
   return (req, res, next) => {
     const permissions = Array.isArray(req.user?.permissions) ? req.user.permissions : [];
-    if (permissions.includes('*') || permissions.includes(permission)) return next();
+    if (permissions.includes('*') || permissions.includes(permission) || (alsoAccept && permissions.includes(alsoAccept))) return next();
+    if (logDenial) {
+      const requestId = crypto.randomUUID();
+      res.setHeader('X-Request-Id', requestId);
+      console.warn(JSON.stringify({
+        event: 'permission_denied',
+        status: 403,
+        method: req.method,
+        route: req.route.path,
+        requiredPermission: permission,
+        requestId
+      }));
+    }
     return res.status(403).json({ error: 'Permission required' });
   };
 }
@@ -980,6 +993,8 @@ function safeJsonParse(value, fallback = null) {
   }
 }
 
+const INITIAL_CONDITION_READ = 'initial-condition:read';
+
 const KNOWN_PERMISSIONS = new Set([
   'patients:read',
   'patients:write',
@@ -991,6 +1006,7 @@ const KNOWN_PERMISSIONS = new Set([
   'documents:write',
   'clinical:read',
   'clinical:write',
+  INITIAL_CONDITION_READ,
   'billing:read',
   'billing:write'
 ]);
@@ -1007,6 +1023,9 @@ function configuredStaffPermissions() {
   const invalid = invalidPermissions(permissions);
   if (invalid.length) {
     throw new Error(`Invalid STAFF_DEFAULT_PERMISSIONS values: ${invalid.join(', ')}`);
+  }
+  if (permissions.includes('patients:read') && permissions.includes('records:write') && !permissions.includes(INITIAL_CONDITION_READ)) {
+    permissions.push(INITIAL_CONDITION_READ);
   }
   return permissions;
 }
@@ -1026,6 +1045,7 @@ const DEFAULT_PERMISSIONS = {
     'documents:write',
     'clinical:read',
     'clinical:write',
+    INITIAL_CONDITION_READ,
     'billing:read',
     'billing:write'
   ]
@@ -4134,11 +4154,21 @@ app.post('/api/patients/:id/tooth-states', authenticateToken, requirePermission(
   res.status(201).json(saved.map(serializeToothState));
 }));
 
-app.get('/api/patients/:id/clinical-chart', authenticateToken, requirePermission('clinical:read'), asyncRoute(async (req, res) => {
+app.get('/api/patients/:id/clinical-chart', authenticateToken, requirePermission('clinical:read', { logDenial: true }), asyncRoute(async (req, res) => {
   const patientId = positiveInteger(req.params.id);
   if (!patientId || !(await patientsRepo.findPatientById(patientId))) return res.status(404).json({ error: 'Patient not found' });
   const rows = await clinicalRepo.clinicalChartByPatient(patientId);
   res.json(rows.map(serializeClinicalChart));
+}));
+
+app.get('/api/patients/:id/initial-condition', authenticateToken, requirePermission(INITIAL_CONDITION_READ, {
+  logDenial: true,
+  alsoAccept: 'clinical:read'
+}), asyncRoute(async (req, res) => {
+  const patientId = positiveInteger(req.params.id);
+  if (!patientId || !(await patientsRepo.findPatientById(patientId))) return res.status(404).json({ error: 'Patient not found' });
+  const entries = await clinicalRepo.initialConditionByPatient(patientId);
+  res.json(entries.map(row => ({ toothNumber: row.tooth_number, notes: row.notes || '' })));
 }));
 
 app.post('/api/patients/:id/clinical-chart', authenticateToken, requirePermission('clinical:write'), async (req, res) => {

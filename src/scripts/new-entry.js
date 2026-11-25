@@ -606,6 +606,7 @@ const pendingTreatmentList = document.getElementById("pending-treatment-list");
 const teethSummary = document.getElementById("teeth-summary");
 const initialConditionSummary = document.getElementById("initial-condition-summary");
 const showInitialConditionBtn = document.getElementById("show-initial-condition");
+const initialConditionAccessNote = document.getElementById("initial-condition-access-note");
 let requestedDentition = null;
 const switchNotice = document.getElementById('dentition-switch-notice');
 const entryToothMap = window.DrRosaToothMap.create(document.getElementById('entry-tooth-map'), {
@@ -1711,6 +1712,7 @@ inputs.addPaymentPart?.addEventListener("click", () => {
 });
 
 showInitialConditionBtn?.addEventListener("click", loadInitialConditionForCurrentPatient);
+window.addEventListener("drrosa-session-changed", updateInitialConditionAccess);
 
 inputs.togglePreviousPayments?.addEventListener("click", () => {
   patientPaymentHistory.expanded = !patientPaymentHistory.expanded;
@@ -1951,20 +1953,54 @@ function updateToothHighlights() {
   entryToothMap.markHistoricalExtractions(window.DrRosaDental.historicalExtractionTeeth(history), latest);
 }
 
+function hasSessionPermission(session, ...required) {
+  const permissions = session?.permissions;
+  return Array.isArray(permissions) && (permissions.includes("*") || required.some(permission => permissions.includes(permission)));
+}
+
+function canReadClinicalData(session = window.DrRosaApi.getSession()) {
+  return hasSessionPermission(session, "clinical:read");
+}
+
+function canReadInitialCondition(session = window.DrRosaApi.getSession()) {
+  return hasSessionPermission(session, "initial-condition:read", "clinical:read");
+}
+
+function updateInitialConditionAccess() {
+  const session = window.DrRosaApi.getSession();
+  const canRead = canReadInitialCondition(session);
+  const canReadToothStates = canReadClinicalData(session);
+  const accessJustGranted = canRead && showInitialConditionBtn.disabled;
+  showInitialConditionBtn.disabled = !canRead;
+  initialConditionAccessNote.hidden = !session || canRead;
+  if (!canReadToothStates && toothStateEvents.length) {
+    toothStateEvents = [];
+    updateToothHighlights();
+  }
+  if (!canRead && initialConditionEntries.length) {
+    initialConditionEntries = [];
+    renderInitialConditionSummary();
+  }
+  if (accessJustGranted && canReadToothStates && selectedPatient()) loadToothStatesForCurrentPatient();
+}
+
 async function loadToothStatesForCurrentPatient() {
   const patient = selectedPatient();
   toothStateEvents = [];
   updateToothHighlights();
-  if (!patient) return;
-  const session = window.DrRosaApi.getSession?.();
-  if (session && session.role !== 'director' && !session.permissions?.includes('clinical:read')) return;
+  if (!patient || !canReadClinicalData()) return;
   try {
     const events = await window.DrRosaApi.getToothStates(patient.id);
-    if (String(selectedPatient()?.id) !== String(patient.id)) return;
+    if (String(selectedPatient()?.id) !== String(patient.id) || !canReadClinicalData()) return;
     toothStateEvents = events;
     updateToothHighlights();
   } catch (error) {
-    if (String(selectedPatient()?.id) === String(patient.id)) showAlert(error.message || 'Stanje zuba nije učitano.', 'error');
+    if (String(selectedPatient()?.id) !== String(patient.id) || !canReadClinicalData()) return;
+    if (error.status === 403) {
+      window.DrRosaApi.verifySession().catch(() => {});
+      return;
+    }
+    showAlert(error.message || 'Stanje zuba nije učitano.', 'error');
   }
 }
 
@@ -1976,7 +2012,7 @@ function renderInitialConditionSummary() {
     return;
   }
   initialConditionSummary.innerHTML = `
-    <h4>Zateceno stanje</h4>
+    <h4>Zatečeno stanje</h4>
     ${initialConditionEntries.map(entry => `
       <div class="condition-entry readonly">
         <div>
@@ -1990,19 +2026,28 @@ function renderInitialConditionSummary() {
 }
 
 async function loadInitialConditionForCurrentPatient() {
-  const patientNameValue = inputs.patient.value.trim();
+  if (!canReadInitialCondition()) return;
   const patient = selectedPatient();
   if (!patient) {
-    showAlert("Prvo odaberite postojeceg pacijenta da bi se prikazalo zateceno stanje.", "error", { persist: true, scroll: true });
+    showAlert("Prvo odaberite postojećeg pacijenta da bi se prikazalo zatečeno stanje.", "error", { persist: true, scroll: true });
     return;
   }
   try {
-    const entries = await window.DrRosaApi.getClinicalChart(patient.id);
-    initialConditionEntries = window.DrRosaToothCondition.initialConditionsFromEntries(entries);
+    const entries = await window.DrRosaApi.getInitialCondition(patient.id);
+    if (String(selectedPatient()?.id) !== String(patient.id) || !canReadInitialCondition()) return;
+    initialConditionEntries = entries;
     renderInitialConditionSummary();
-    showAlert(initialConditionEntries.length ? "Zateceno stanje je prikazano ispod mape zuba." : "Pacijent nema uneto zateceno stanje.", "info");
+    showAlert(initialConditionEntries.length ? "Zatečeno stanje je prikazano ispod mape zuba." : "Pacijent nema uneto zatečeno stanje.", "info");
   } catch (error) {
-    showAlert(error.message || "Zateceno stanje nije ucitano.", "error", { persist: true, scroll: true });
+    if (String(selectedPatient()?.id) !== String(patient.id) || !canReadInitialCondition()) return;
+    if (error.status === 403) {
+      initialConditionEntries = [];
+      renderInitialConditionSummary();
+      showAlert(initialConditionAccessNote.textContent, "error", { persist: true, scroll: true });
+      window.DrRosaApi.verifySession().catch(() => {});
+      return;
+    }
+    showAlert(error.message || "Zatečeno stanje nije učitano.", "error", { persist: true, scroll: true });
   }
 }
 
@@ -2223,6 +2268,7 @@ form.addEventListener("submit", async (event) => {
   setPreviousDebtPaymentControlsEnabled(false);
   if (!recordParam) setDefaultVisitDate();
   if (!await requireAccess()) return;
+  updateInitialConditionAccess();
   try {
     await procedureCatalog.loadFromApi?.();
     await populateCodebookSelects();
