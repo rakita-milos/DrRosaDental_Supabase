@@ -21,6 +21,9 @@ async function setup(context, { permissions = [] } = {}) {
     if (url.pathname.startsWith('/api/')) {
       if (url.pathname === '/api/auth/logout') return route.fulfill({ json: { success: true } });
       if (url.pathname === '/api/auth/login') rejected = false;
+      if (!rejected && url.pathname === '/api/auth/activity') {
+        session.idleExpiresAt = new Date(Date.now() + 20 * 60000).toISOString();
+      }
       if (url.pathname.startsWith('/api/auth/')) return route.fulfill({
         status: rejected ? 401 : 200,
         json: rejected ? { code: 'SESSION_ENDED' } : { ...session, user: sessionUser, serverTime: new Date().toISOString() },
@@ -87,8 +90,16 @@ test('idle deadline warns then opens standard login, discards draft and allows l
   await setup(context);
   await page.clock.install();
   await page.goto('/src/pages/new-patient.html');
+  await page.waitForFunction(() => Number.isFinite(window.DrRosaApi.getSession()?.clockOffsetMs));
+  const initialDeadline = await page.evaluate(() => window.DrRosaApi.getSession().idleExpiresAt);
   await page.locator('#first-name').fill('Unsaved synthetic draft');
-  await page.clock.fastForward(19 * 60000 + 1000);
+  // Advance the clock only after the activity response has updated the local deadline.
+  await page.waitForFunction(previous => window.DrRosaApi.getSession()?.idleExpiresAt !== previous, initialDeadline);
+  const remaining = await page.evaluate(() => {
+    const { idleExpiresAt, clockOffsetMs } = window.DrRosaApi.getSession();
+    return Date.parse(idleExpiresAt) - Date.now() - clockOffsetMs;
+  });
+  await page.clock.fastForward(remaining - 30000);
   await expect(page.locator('#drrosa-session-warning')).toBeVisible();
   await page.clock.fastForward(60000);
   await expect(page).toHaveURL(/login\.html\?reason=session-ended/);
