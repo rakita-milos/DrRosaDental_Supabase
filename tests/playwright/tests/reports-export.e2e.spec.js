@@ -352,7 +352,7 @@ test.afterEach(async ({ request, baseURL }) => {
   await cleanupRegressionData(request, baseURL, [TEST_PREFIX]);
 });
 
-async function createExportFixture(request, baseURL) {
+async function createExportFixture(request, baseURL, visitDate = "2026-05-11") {
   const stamp = Date.now();
   return createPatientWithRecord(request, baseURL, {
     patient: {
@@ -361,7 +361,7 @@ async function createExportFixture(request, baseURL) {
       email: `${TEST_PREFIX.toLowerCase()}.${stamp}@example.com`
     },
     record: {
-      visitDate: "2026-05-11",
+      visitDate,
       procedure: "Kontrola",
       amount: 432,
       currency: "RSD",
@@ -424,15 +424,16 @@ test("director financial report exports contain the same cross-role data", async
 });
 
 test("director monthly Pazari groups shifts and currencies once per day in the table and exports", async ({ page, request, baseURL }) => {
-  const { patient } = await createExportFixture(request, baseURL);
+  // Use a separate year so other suites cannot contribute to these monthly totals.
+  const { patient } = await createExportFixture(request, baseURL, "2024-05-11");
   for (const [date, receiptShift, currency, amounts, exchangeRateToRsd] of [
-    ["2026-05-11", "Prva smena", "RSD", [100, 200], 1],
-    ["2026-05-11", "Prva smena", "EUR", [10], 117],
-    ["2026-05-11", "Druga smena", "RSD", [400], 1],
-    ["2026-05-11", "Druga smena", "EUR", [20], 117],
-    ["2026-05-11", "Smena nepoznata", "USD", [5], 100], // Kurs uplate ostavlja deo duga po kursu šifarnika.
-    ["2026-05-12", "Prva smena", "RSD", [50], 1],
-    ["2026-06-11", "Druga smena", "RSD", [700], 1]
+    ["2024-05-11", "Prva smena", "RSD", [100, 200], 1],
+    ["2024-05-11", "Prva smena", "EUR", [10], 117],
+    ["2024-05-11", "Druga smena", "RSD", [400], 1],
+    ["2024-05-11", "Druga smena", "EUR", [20], 117],
+    ["2024-05-11", "Smena nepoznata", "USD", [5], 100], // Kurs uplate ostavlja deo duga po kursu šifarnika.
+    ["2024-05-12", "Prva smena", "RSD", [50], 1],
+    ["2024-06-11", "Druga smena", "RSD", [700], 1]
   ]) {
     await createRecord(request, baseURL, {
       patientId: patient.id, visitDate: date, currency, amount: 0,
@@ -454,7 +455,7 @@ test("director monthly Pazari groups shifts and currencies once per day in the t
   const periodMenu = page.locator(".excel-report-period label[for='excel-month-select']");
   await periodMenu.locator(".custom-select-button").click();
   await periodMenu.locator(".custom-select-list").getByRole("option", { name: "Maj", exact: true }).click();
-  await year.selectOption("2026");
+  await year.selectOption("2024");
   const table = page.locator("#excel-sheet-table");
   const dailyRows = table.locator("tbody tr");
   await expect(table.locator("thead th")).toHaveText([
@@ -468,15 +469,15 @@ test("director monthly Pazari groups shifts and currencies once per day in the t
   ]);
   await expect(dailyRows.last().locator("td").nth(11)).toHaveText("4.760,00");
   await month.selectOption("5");
-  await expect(table.locator("caption")).toHaveText("PAZARI · Jun 2026.");
+  await expect(table.locator("caption")).toHaveText("PAZARI · Jun 2024.");
   await expect(dailyRows.locator("td:first-child")).toHaveText(["11", "Ukupno"]);
   await expect(dailyRows.first().locator("td").nth(3)).toHaveText("700,00");
   await month.selectOption("4");
   await expect(dailyRows.locator("td:first-child")).toHaveText(["11", "12", "Ukupno"]);
 
   const { download, pdf } = await directorPanel.exportCurrentReport("excel-report", { renderPdf: true });
-  await expectDownloadedExcelContains(download, ["PAZARI", "Maj 2026.", "I smena RSD", "II smena EUR", "4.710,00", "4.760,00"]);
-  expectPdfReportContains(pdf, ["PAZARI", "Maj 2026.", "I smena RSD", "II smena EUR", "Poreklo datuma", "4.710,00", "4.760,00"]);
+  await expectDownloadedExcelContains(download, ["PAZARI", "Maj 2024.", "I smena RSD", "II smena EUR", "4.710,00", "4.760,00"]);
+  expectPdfReportContains(pdf, ["PAZARI", "Maj 2024.", "I smena RSD", "II smena EUR", "Poreklo datuma", "4.710,00", "4.760,00"]);
   expect(pdf.days).toEqual(["11", "12", "Ukupno"]);
   const document = pdf.bytes.toString("latin1");
   expect(document.startsWith("%PDF")).toBe(true);
