@@ -48,6 +48,7 @@ for (const failure of ['network', 'json']) {
     await entry.gotoPatient(patient.id);
     const keys = await loseFirstPaymentResponse(page, `**/api/records/${record.id}/payment-parts`, failure);
     await entry.openDebtPayment(record.id);
+    await page.locator('#previous-debt-receipt-shift').selectOption('Druga smena');
     await entry.debtPaymentAmount.fill('100');
     await entry.debtPaymentSubmit.click();
     await expect(entry.debtPaymentSubmit).toHaveText('Proveri uplatu');
@@ -58,6 +59,7 @@ for (const failure of ['network', 'json']) {
     let saved = await apiGet(request, baseURL, `/api/records/${record.id}`);
     expect(Number(saved.amount_due)).toBe(200);
     expect(saved.paymentParts).toHaveLength(1);
+    expect(saved.paymentParts[0].receiptShift).toBe('Druga smena');
     expect(keys).toHaveLength(2);
     expect(keys[0]).toBeTruthy();
     expect(keys[1]).toBe(keys[0]);
@@ -79,11 +81,21 @@ for (const failure of ['network', 'json']) {
     const invoice = await createInvoice(request, baseURL, patient.id, { currency: 'RSD', items: [{ description: 'Synthetic exam', quantity: 1, unitPrice: 300 }] });
     await authenticate(page, 'staff');
     const dashboard = new PatientDashboardPage(page);
-    await dashboard.gotoPatient(patient.id);
+    let finishLedgerRequest;
+    const ledgerRequest = new Promise(resolve => { finishLedgerRequest = resolve; });
+    await page.route(`**/api/patients/${patient.id}/ledger`, async route => {
+      await ledgerRequest;
+      await route.continue();
+    }, { times: 1 });
     const keys = await loseFirstPaymentResponse(page, `**/api/invoices/${invoice.id}/payments`, failure);
-    await dashboard.payInvoice(invoice.id, 100);
-    await expect(dashboard.invoiceMessage).toContainText('nije potvrđen');
-    await expect(dashboard.invoicePaymentButton(invoice.id)).toHaveText('Proveri uplatu');
+    try {
+      await dashboard.gotoPatient(patient.id);
+      await dashboard.payInvoice(invoice.id, 100);
+      await expect(dashboard.invoiceMessage).toContainText('nije potvrđen');
+      await expect(dashboard.invoicePaymentButton(invoice.id)).toHaveText('Proveri uplatu');
+    } finally {
+      finishLedgerRequest();
+    }
     await dashboard.payInvoice(invoice.id);
     await expect(dashboard.invoiceMessage).toContainText('Uplata je sačuvana');
     await expect(dashboard.invoicePaymentButton(invoice.id)).toBeEnabled();
@@ -504,12 +516,9 @@ test("api: treatment plan, perio, invoice and insurance workflows", async ({ req
   const analyzed = await request.post(`${baseURL}/api/documents/${image.id}/imaging/analyze`, {
     headers: authHeaders("staff")
   });
-  expect(analyzed.status()).toBe(200);
-  const analyzedDocument = await analyzed.json();
-  expect(analyzedDocument.id).toBe(image.id);
-  expect(analyzedDocument.aiFindings.length).toBeGreaterThan(0);
+  expect(analyzed.status()).toBe(501);
   documents = await apiGet(request, baseURL, `/api/patients/${patient.id}/documents`);
-  expect(documents.find(item => item.id === image.id)?.aiFindings.length).toBeGreaterThan(0);
+  expect(documents.find(item => item.id === image.id)?.aiFindings).toEqual([]);
 
   const attachment = await request.post(`${baseURL}/api/insurance-claims/${claim.id}/attachments`, {
     headers: authHeaders("staff"),
@@ -523,14 +532,16 @@ test("api: treatment plan, perio, invoice and insurance workflows", async ({ req
   const eligibility = await request.post(`${baseURL}/api/insurance-claims/${claim.id}/check-eligibility`, {
     headers: authHeaders("staff")
   });
-  expect(eligibility.status()).toBe(200);
-  expect(await eligibility.json()).toMatchObject({ id: claim.id, eligibilityStatus: "active", payerControlNumber: expect.any(String) });
+  expect(eligibility.status()).toBe(501);
 
   const submitted = await request.post(`${baseURL}/api/insurance-claims/${claim.id}/submit`, {
     headers: authHeaders("staff")
   });
-  expect(submitted.status()).toBe(200);
-  expect(await submitted.json()).toMatchObject({ id: claim.id, status: "submitted", submittedAt: expect.any(String) });
+  expect(submitted.status()).toBe(501);
+  const untouched = await apiGet(request, baseURL, `/api/patients/${patient.id}/insurance-claims`);
+  expect(untouched.find(item => item.id === claim.id)).toMatchObject({
+    status: claim.status, payerControlNumber: claim.payerControlNumber, submittedAt: claim.submittedAt
+  });
 
   const era = await request.post(`${baseURL}/api/insurance-claims/${claim.id}/era`, {
     headers: authHeaders("staff"),
@@ -545,7 +556,6 @@ test("api: treatment plan, perio, invoice and insurance workflows", async ({ req
   claims = await apiGet(request, baseURL, `/api/patients/${patient.id}/insurance-claims`);
   expect(claims.find(item => item.id === claim.id)).toMatchObject({
     status: "partially_approved",
-    eligibilityStatus: "active",
     eraStatus: "received",
     approvedAmount: 300,
     paidAmount: 300,

@@ -30,6 +30,11 @@ function layoutAudit() {
     .filter(element => !element.classList.contains("custom-select-native"));
   const offscreenControls = controls.map(element => {
     const rect = element.getBoundingClientRect();
+    const toothMap = element.closest('.dentition-panel');
+    if (toothMap && getComputedStyle(toothMap).overflowX === 'auto' && toothMap.scrollWidth > toothMap.clientWidth) {
+      const frame = toothMap.getBoundingClientRect();
+      if (frame.left >= -2 && frame.right <= viewportWidth + 2) return null;
+    }
     return rect.left < -2 || rect.right > viewportWidth + 2
       ? {
         tag: element.tagName.toLowerCase(),

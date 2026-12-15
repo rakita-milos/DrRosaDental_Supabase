@@ -222,6 +222,5 @@ cancelBtn.addEventListener("click", () => {
       onRemove: entry => entry.id ? window.DrRosaApi.deleteClinicalChartEntry(entry.id) : undefined
     });
   }
-  setExtraFieldsOpen(false);
   await loadPatientForEdit();
 })();

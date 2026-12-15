@@ -6,6 +6,8 @@ const { createPool } = require('../db/postgres');
 const { assertIsolatedMigrationDatabase } = require('./local-migration-safety');
 
 const migrationsDir = path.join(__dirname, '..', '..', 'supabase', 'migrations');
+const canonicalBillingFilename = '20261023124917_billing_request_integrity.sql';
+const previousBillingFilename = '20261015223148_billing_request_integrity.sql';
 
 async function main() {
   assertIsolatedMigrationDatabase({
@@ -27,6 +29,17 @@ async function main() {
       if (alreadyApplied.rowCount) {
         console.log(`Skipped ${file} (already applied)`);
         continue;
+      }
+      if (file === canonicalBillingFilename) {
+        // The hosted version contains the same DDL with migration timeouts.
+        const reconciled = await pool.query(
+          'UPDATE app.schema_migrations SET filename = $1 WHERE filename = $2',
+          [canonicalBillingFilename, previousBillingFilename]
+        );
+        if (reconciled.rowCount) {
+          console.log(`Reconciled local migration ${file}`);
+          continue;
+        }
       }
       const sql = await fs.promises.readFile(path.join(migrationsDir, file), 'utf8');
       const client = await pool.connect();

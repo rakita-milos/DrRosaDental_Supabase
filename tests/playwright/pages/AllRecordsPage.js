@@ -1,4 +1,5 @@
 const { expect } = require("@playwright/test");
+const { capturePdfReport } = require("../utils/exports");
 
 class AllRecordsPage {
   constructor(page) {
@@ -120,17 +121,13 @@ class AllRecordsPage {
     await this.paymentFilter.selectOption(status);
   }
 
-  async exportFilteredTable({ closePopup = true } = {}) {
+  async exportFilteredTable() {
     const downloadPromise = this.page.waitForEvent("download");
     await this.exportExcel.click();
     const download = await downloadPromise;
 
-    const popupPromise = this.page.waitForEvent("popup");
-    await this.exportPdf.click();
-    const popup = await popupPromise;
-    await popup.waitForLoadState("domcontentloaded").catch(() => {});
-    if (closePopup) await popup.close();
-    return { download, popup };
+    const pdf = await capturePdfReport(this.page, this.exportPdf);
+    return { download, pdf };
   }
 }
 

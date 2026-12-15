@@ -1,3 +1,5 @@
+SET LOCAL lock_timeout = '10s';
+SET LOCAL statement_timeout = '60s';
 -- Internal backend state. No historical invoice numbers or ledger amounts are rewritten.
 -- Keep old application writers from inserting between the bootstrap and trigger installation.
 LOCK TABLE app.invoices IN SHARE ROW EXCLUSIVE MODE;

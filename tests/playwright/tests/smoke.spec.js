@@ -1,5 +1,5 @@
 const { test, expect } = require("@playwright/test");
-const { authenticate, credentialsFor } = require("../utils/auth");
+const { authenticate } = require("../utils/auth");
 const { LoginPage } = require("../pages/LoginPage");
 const { DashboardPage } = require("../pages/DashboardPage");
 const { NewPatientPage } = require("../pages/NewPatientPage");
@@ -14,24 +14,7 @@ test.beforeEach(async ({ page }) => {
   await page.evaluate(() => localStorage.clear());
 });
 
-async function unlockStaffForLogin(request, baseURL) {
-  const staff = credentialsFor("staff");
-  const director = credentialsFor("director");
-  await request.post(`${baseURL}/api/director/security/users/1/reset-password`, {
-    headers: authHeaders("director"),
-    data: { newPassword: director.password }
-  });
-  await request.post(`${baseURL}/api/director/security/users/2/reset-password`, {
-    headers: authHeaders("director"),
-    data: { newPassword: staff.password }
-  });
-  await request.post(`${baseURL}/api/director/security/users/2/unlock`, {
-    headers: authHeaders("director")
-  });
-}
-
-test("login smoke test for staff and director roles", async ({ page, request, baseURL }) => {
-  await unlockStaffForLogin(request, baseURL);
+test("login smoke test for staff and director roles", async ({ page }) => {
   const loginPage = new LoginPage(page);
 
   await loginPage.loginAs("staff");
@@ -128,7 +111,13 @@ test("full patient and visit CRUD smoke test", async ({ page, request, baseURL }
   await patientDashboard.expectLoaded(updatedFullName);
 
   await patientDashboard.editFirstRecord();
-  await expect(newEntry.procedure).toHaveValue(procedureValue);
+  const previousTreatment = page.locator(".general-treatment-item").filter({ hasText: createdProcedure });
+  await expect(previousTreatment).toHaveCount(1);
+  if (!await page.locator("#procedure-fallback-block").isVisible()) {
+    await page.locator("#toggle-procedure-fallback").click();
+  }
+  await previousTreatment.getByRole("button", { name: /Obriši opšti postupak/ }).click();
+  await newEntry.activity.selectOption(activityValue, { force: true });
   await newEntry.procedure.selectOption(updatedProcedureValue, { force: true });
   const updatedProcedure = (await newEntry.procedure.locator("option:checked").textContent()).trim();
   await newEntry.save();

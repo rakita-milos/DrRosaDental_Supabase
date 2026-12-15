@@ -149,7 +149,7 @@ credentials, then run:
 docker compose -f docker-compose.example.yml up --build
 ```
 
-The container healthcheck calls `/api/health`. Keep uploads and scanner inbox
+The container healthcheck calls `/api/ready`. Keep uploads and scanner inbox
 on persistent volumes; PostgreSQL persistence is handled by Supabase.
 
 ### Optional development server

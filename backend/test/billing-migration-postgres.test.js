@@ -34,7 +34,7 @@ test('billing migration upgrades historical data and protects internal state', {
     IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='service_role') THEN CREATE ROLE service_role NOLOGIN BYPASSRLS; END IF;
   END $$`);
   const dir = path.join(__dirname, '../../supabase/migrations');
-  const migration = '20261015223148_billing_request_integrity.sql';
+  const migration = '20261023124917_billing_request_integrity.sql';
   for (const file of (await fs.readdir(dir)).filter(file => file.endsWith('.sql') && file < migration).sort()) {
     await client.query(await fs.readFile(path.join(dir, file), 'utf8'));
   }

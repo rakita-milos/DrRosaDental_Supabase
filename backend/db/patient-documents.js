@@ -125,15 +125,6 @@ function createPostgresPatientDocumentsRepository(pool) {
         WHERE id = ?
       `, [...imagingUpdateParams(document, { postgres: true }), id]);
       return this.findById(id);
-    },
-
-    async saveAiFindings(id, findingsJson) {
-      await execute(pool, `
-        UPDATE patient_documents
-        SET ai_findings = ?, claim_attachment_ready = true, updated_at = now()
-        WHERE id = ?
-      `, [findingsJson, id]);
-      return this.findById(id);
     }
   };
 }

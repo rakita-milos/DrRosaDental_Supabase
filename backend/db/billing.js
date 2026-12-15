@@ -125,15 +125,6 @@ function createPostgresBillingRepository(pool, inTransaction = false) {
       `, claimParams(claim));
       return this.findClaim(id);
     },
-    async updateEligibility({ claimId, status, note, payerControlNumber }) {
-      await execute(pool, `
-        UPDATE insurance_claims
-        SET status = 'eligibility_checked', eligibility_status = ?, eligibility_notes = ?,
-            payer_control_number = ?, updated_at = now()
-        WHERE id = ?
-      `, [status, note, payerControlNumber, claimId]);
-      return this.findClaim(claimId);
-    },
     findClaimDocument({ documentId, patientId }) {
       return queryOne(pool, 'SELECT * FROM patient_documents WHERE id = ? AND patient_id = ? AND is_deleted = false', [documentId, patientId]);
     },
@@ -145,21 +136,6 @@ function createPostgresBillingRepository(pool, inTransaction = false) {
         `, [claimId, documentId, attachmentType, clearinghouseRef, notes, createdBy]);
         await execute(client, 'UPDATE patient_documents SET claim_attachment_ready = true, updated_at = now() WHERE id = ?', [documentId]);
         return id;
-      });
-    },
-    async attachmentCount(claimId) {
-      const row = await queryOne(pool, 'SELECT COUNT(*)::int as count FROM insurance_claim_attachments WHERE claim_id = ?', [claimId]);
-      return Number(row?.count || 0);
-    },
-    async submitClaim({ claimId, submittedAt, clearinghouseRef, notes }) {
-      return transaction(async (client) => {
-        await execute(client, `
-          UPDATE insurance_claims
-          SET status = 'submitted', submitted_at = ?, clearinghouse_ref = ?, notes = ?, updated_at = now()
-          WHERE id = ?
-        `, [submittedAt, clearinghouseRef, notes, claimId]);
-        await execute(client, "UPDATE insurance_claim_attachments SET status = 'submitted', clearinghouse_ref = ? WHERE claim_id = ?", [clearinghouseRef, claimId]);
-        return queryOne(client, 'SELECT * FROM insurance_claims WHERE id = ?', [claimId]);
       });
     },
     async postEra({ claim, era, ledger }) {

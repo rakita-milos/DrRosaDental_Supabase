@@ -96,18 +96,7 @@ test("api regression: prevents doctor and chair overlapping active appointments"
     email: `${TEST_PREFIX.toLowerCase()}.conflict.${stamp}@example.com`
   });
 
-  const firstAppointment = await createAppointment(request, baseURL, {
-    patientId: patient.id,
-    doctorId,
-    chairId,
-    startsAt: "2026-06-03T09:00:00.000Z",
-    durationMinutes: 60,
-    procedureId: procedure.id,
-    procedure: procedure.name,
-    note: `${TEST_PREFIX} conflict first`
-  });
-
-  const response = await request.post(`${baseURL}/api/appointments`, {
+  const responses = await Promise.all(['first', 'second'].map(suffix => request.post(`${baseURL}/api/appointments`, {
     headers: authHeaders("staff"),
     data: {
       patient_id: patient.id,
@@ -115,17 +104,17 @@ test("api regression: prevents doctor and chair overlapping active appointments"
       chair_id: chairId,
       procedure_id: procedure.id,
       procedure_name: procedure.name,
-      starts_at: "2026-06-03T09:30:00.000Z",
+      starts_at: "2026-06-03T09:00:00.000Z",
       duration_minutes: 30,
-      notes: `${TEST_PREFIX} conflict overlap`
+      notes: `${TEST_PREFIX} conflict ${suffix}`
     }
-  });
-
-  expect(response.status()).toBe(409);
-  expect(await response.json()).toMatchObject({ error: expect.stringContaining("preklapa") });
+  })));
+  expect(responses.map(response => response.status()).sort()).toEqual([201, 409]);
+  const firstAppointment = await responses.find(response => response.status() === 201).json();
+  expect(await responses.find(response => response.status() === 409).json()).toMatchObject({ error: expect.stringContaining("preklapa") });
   const appointments = await apiGet(request, baseURL, "/api/appointments?from=2026-06-03T00:00:00.000Z&to=2026-06-04T00:00:00.000Z", "staff");
   expect(appointments.filter(item => item.id === firstAppointment.id)).toHaveLength(1);
-  expect(appointments.some(item => item.notes === `${TEST_PREFIX} conflict overlap`)).toBe(false);
+  expect(appointments.filter(item => item.notes?.startsWith(`${TEST_PREFIX} conflict `))).toHaveLength(1);
 });
 
 test("integration: director configures Google Calendar settings and sync queue is processed locally", async ({ request, baseURL }) => {

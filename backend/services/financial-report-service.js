@@ -109,7 +109,8 @@ function buildFinancialReport({ records = [], currencies = [], total_patients = 
     totalRevenue, totalDebt, totalAmount: round(priceRsd), totalPatients: Number(total_patients), totalVisits: records.length,
     paymentPercentage, revenueByCurrency, debtByCurrency, totalByCurrency, legacyPaymentCount,
     patients: [...patients.values()].sort((a, b) => String(a.patient).localeCompare(String(b.patient)) || a.patientId - b.patientId)
-      .map(({ priceRsd: price, paidRsd: paid, ...patient }) => ({ ...patient, percentage: percentage(paid, price) })),
+      // Keep the unrounded comparable values for weighted totals after filtering.
+      .map(patient => ({ ...patient, percentage: percentage(patient.paidRsd, patient.priceRsd) })),
     valuation: { revenue: 'saved-payment-rates', debt: 'current-codebook-rates', collection: 'paid-share-of-visit-price-at-current-rates', legacyRevenue: 'current-codebook-rates' },
     details: { revenue: totalRevenue.toFixed(2), debt: totalDebt.toFixed(2), paidPercentage: paymentPercentage }
   };
@@ -129,4 +130,54 @@ function buildProceduresReport({ records = [], currencies = [] } = {}) {
     .map(({ procedure, count, total }) => ({ procedure, count, percentage: Number((count / records.length * 100).toFixed(1)), avgCost: round(total / count) }));
 }
 
-module.exports = { buildFinancialReport, buildProceduresReport };
+function buildMonthlyReport(snapshot, asOf) {
+  const convert = currencyConverter(snapshot.currencies || []);
+  const months = Array.from({ length: 12 }, () => ({
+    received: 0, work: 0, debt: 0, expense: 0, receipts: [], balances: [], services: [], expenses: []
+  }));
+  const monthOf = date => months[Number(date.slice(5, 7)) - 1];
+  const receipts = new Map();
+  for (const part of snapshot.receipts || []) {
+    const { receipt_date: date, currency, visit_date_only: legacy } = part;
+    const shift = part.receipt_shift || "Smena nepoznata";
+    const key = JSON.stringify([date,shift,currency,legacy]);
+    if (!receipts.has(key)) receipts.set(key, { date, shift, currency, legacy, amount: 0, rsd: 0 });
+    const row = receipts.get(key);
+    row.amount = round(row.amount + amount(part.amount));
+    row.rsd += receiptValueRsd(part, convert);
+  }
+  for (const row of receipts.values()) {
+    const month = monthOf(row.date);
+    month.received += row.rsd;
+    row.rsd = round(row.rsd);
+    month.receipts.push(row);
+  }
+  const balances = new Map();
+  for (const visit of snapshot.visits || []) {
+    const month = monthOf(visit.visit_date);
+    month.work += convert(visit.price, visit.currency);
+    month.debt += convert(visit.debt, visit.currency);
+    if (Number(visit.debt) > 0) {
+      const key = JSON.stringify([visit.visit_date,visit.currency]);
+      if (!balances.has(key)) balances.set(key, { date: visit.visit_date, currency: visit.currency, amount: 0 });
+      balances.get(key).amount += Number(visit.debt);
+    }
+  }
+  for (const row of balances.values()) monthOf(row.date).balances.push(row);
+  for (const item of snapshot.services || []) {
+    monthOf(item.visit_date).services.push({ date: item.visit_date, activity: item.activity, label: item.procedure,
+      count: item.count, amount: round(convert(item.amount,item.currency)) });
+  }
+  for (const item of snapshot.expenses || []) {
+    const month = monthOf(item.date);
+    const rsd = convert(item.amount,item.currency);
+    month.expense += rsd;
+    month.expenses.push({ date: item.date, label: item.label, currency: item.currency, amount: item.amount, rsd: round(rsd) });
+  }
+  for (const month of months) {
+    for (const key of ['received','work','debt','expense']) month[key] = round(month[key]);
+  }
+  return { asOf, firstYear: snapshot.first_year ?? null, months };
+}
+
+module.exports = { buildFinancialReport, buildProceduresReport, buildMonthlyReport };

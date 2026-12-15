@@ -1,4 +1,5 @@
 const { expect } = require("@playwright/test");
+const { capturePdfReport } = require("../utils/exports");
 
 class DirectorPanelPage {
   constructor(page) {
@@ -36,17 +37,13 @@ class DirectorPanelPage {
     await expect(this.page.locator(`${tableSelector} tr`).first()).toBeVisible();
   }
 
-  async exportCurrentReport(reportId, { closePopup = true } = {}) {
+  async exportCurrentReport(reportId, options) {
     const downloadPromise = this.page.waitForEvent("download");
     await this.page.locator(`#${reportId} .export-report-excel`).click();
     const download = await downloadPromise;
 
-    const popupPromise = this.page.waitForEvent("popup");
-    await this.page.locator(`#${reportId} .export-report-pdf`).click();
-    const popup = await popupPromise;
-    await popup.waitForLoadState("domcontentloaded").catch(() => {});
-    if (closePopup) await popup.close();
-    return { download, popup };
+    const pdf = await capturePdfReport(this.page, this.page.locator(`#${reportId} .export-report-pdf`), options);
+    return { download, pdf };
   }
 
   async backToReports(reportId) {

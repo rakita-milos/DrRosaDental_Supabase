@@ -40,14 +40,30 @@ function phoneLookupKeys(value) {
   return Array.from(keys);
 }
 
-function createPostgresCalendarRepository(pool) {
+function createPostgresCalendarRepository(pool, inTransaction = false) {
+  const transaction = work => inTransaction ? work(pool) : withTransaction(pool, work);
   return {
+    withAppointmentMutation(work) {
+      return transaction(client => work(createPostgresCalendarRepository(client, true), client));
+    },
+
+    async lockAppointmentById(id) {
+      const row = await queryOne(pool, 'SELECT id FROM appointments WHERE id = ? FOR UPDATE', [id]);
+      return row ? this.appointmentById(id) : null;
+    },
     listActiveChairs() {
       return queryMany(pool, 'SELECT id, name, is_active FROM chairs WHERE is_active = true ORDER BY name');
     },
 
     listAppointments({ from, to, doctorId = null, status = null }) {
-      const filters = ['a.starts_at < ?', 'a.ends_at > ?'];
+      const filters = [
+        'a.starts_at < ?',
+        'a.ends_at > ?',
+        `(a.status <> 'cancelled' OR NOT EXISTS (
+          SELECT FROM calendar_sync_queue q WHERE q.appointment_id = a.id
+            AND q.action = 'delete_google_event' AND q.status IN ('pending','retry','processing','failed')
+        ))`
+      ];
       const params = [to, from];
       if (doctorId) {
         filters.push('a.doctor_id = ?');
@@ -204,7 +220,7 @@ function createPostgresCalendarRepository(pool) {
     },
 
     createPublicBooking({ patient, appointment, booking }) {
-      return withTransaction(pool, async client => {
+      return transaction(async client => {
         let patientRow = patient.email ? await queryOne(client, 'SELECT * FROM patients WHERE lower(email) = lower(?) LIMIT 1', [patient.email]) : null;
         if (!patientRow) {
           const patientId = await insertReturningId(client, 'INSERT INTO patients (first_name, last_name, email, phone) VALUES (?, ?, ?, ?)', [patient.firstName, patient.lastName, patient.email, patient.phone]);
@@ -229,7 +245,7 @@ function createPostgresCalendarRepository(pool) {
     },
 
     async pendingSyncCount() {
-      const row = await queryOne(pool, "SELECT COUNT(*)::int as count FROM calendar_sync_queue WHERE status IN ('pending', 'retry', 'failed')");
+      const row = await queryOne(pool, "SELECT COUNT(*)::int as count FROM calendar_sync_queue WHERE status IN ('pending', 'retry', 'processing', 'failed')");
       return Number(row?.count || 0);
     },
 
@@ -249,55 +265,84 @@ function createPostgresCalendarRepository(pool) {
         VALUES (?, ?, ?, ?, CASE WHEN ? = 'skipped' THEN now() ELSE NULL END)
       `, [appointmentId, action, status, status === 'skipped' ? 'Google Calendar sync is disabled.' : null, status]);
       await execute(pool, 'UPDATE appointments SET google_sync_status = ?, updated_at = now() WHERE id = ?', [status === 'pending' ? 'pending' : 'skipped', appointmentId]);
+      return status;
     },
 
-    pendingSyncQueue(limit) {
-      return queryMany(pool, `
-        SELECT q.*, a.google_event_id, a.procedure_name, a.starts_at, a.ends_at, a.notes,
-               p.first_name || ' ' || p.last_name as patient_name,
-               d.google_color_id as doctor_google_color_id
-        FROM calendar_sync_queue q
+    claimCalendarSync(leaseToken) {
+      return queryOne(pool, `
+        WITH candidate AS (
+          SELECT q.id
+          FROM calendar_sync_queue q
+          WHERE q.status IN ('pending', 'retry', 'processing')
+            AND (q.lease_until IS NULL OR q.lease_until <= clock_timestamp())
+            AND NOT EXISTS (
+              SELECT FROM calendar_sync_queue earlier
+              WHERE earlier.appointment_id = q.appointment_id AND earlier.id < q.id
+                AND earlier.status IN ('pending', 'retry', 'processing')
+            )
+          ORDER BY q.id LIMIT 1
+          FOR UPDATE OF q SKIP LOCKED
+        ), claimed AS (
+          UPDATE calendar_sync_queue q
+          SET status = 'processing', lease_token = ?, lease_until = clock_timestamp() + interval '2 minutes'
+          FROM candidate c WHERE q.id = c.id
+          RETURNING q.id, q.appointment_id, q.action
+        )
+        SELECT q.*, a.google_event_id, a.starts_at, a.ends_at, a.status AS appointment_status,
+               d.google_color_id AS doctor_google_color_id
+        FROM claimed q
         LEFT JOIN appointments a ON q.appointment_id = a.id
-        LEFT JOIN patients p ON p.id = a.patient_id
         LEFT JOIN doctors d ON d.id = a.doctor_id
-        WHERE q.status IN ('pending', 'retry')
-        ORDER BY q.created_at
-        LIMIT ?
-      `, [limit]);
+      `, [leaseToken]);
     },
 
-    async markSyncSkipped({ queueId, appointmentId, error }) {
-      await execute(pool, `
-        UPDATE calendar_sync_queue
-        SET status = 'skipped', attempts = attempts + 1, last_error = ?, processed_at = now()
-        WHERE id = ?
-      `, [error, queueId]);
-      await execute(pool, 'UPDATE appointments SET google_sync_status = ?, updated_at = now() WHERE id = ?', ['skipped', appointmentId]);
+    finishCalendarSync({ queueId, appointmentId, leaseToken, googleEventId, skippedReason = null, deleteCancelled = false }) {
+      return transaction(async client => {
+        const appointment = await queryOne(client, 'SELECT id FROM appointments WHERE id = ? FOR UPDATE', [appointmentId]);
+        const result = await execute(client, `
+          UPDATE calendar_sync_queue
+          SET status = ?, attempts = attempts + 1, last_error = ?, processed_at = now(),
+              lease_token = NULL, lease_until = NULL
+          WHERE id = ? AND lease_token = ?
+        `, [skippedReason ? 'skipped' : 'done', skippedReason, queueId, leaseToken]);
+        if (!result.changes) return false;
+        if (appointment && deleteCancelled && !skippedReason) {
+          const removed = await execute(client, `
+            DELETE FROM appointments
+            WHERE id = ? AND status = 'cancelled'
+              AND NOT EXISTS (SELECT FROM calendar_sync_queue q WHERE q.appointment_id = appointments.id
+                AND q.status IN ('pending','retry','processing'))
+          `, [appointmentId]);
+          if (removed.changes) return true;
+        }
+        if (appointment) {
+          await execute(client, `
+            UPDATE appointments
+            SET google_event_id = CASE WHEN ? THEN google_event_id ELSE ? END,
+                google_sync_status = CASE WHEN EXISTS (
+                  SELECT FROM calendar_sync_queue q WHERE q.appointment_id = appointments.id
+                  AND q.status IN ('pending','retry','processing')
+                ) THEN 'pending' ELSE ? END, updated_at = now()
+            WHERE id = ?
+          `, [Boolean(skippedReason), googleEventId, skippedReason ? 'skipped' : 'synced', appointmentId]);
+        }
+        if (!skippedReason) {
+          await execute(client, 'UPDATE google_calendar_settings SET last_sync_at = now(), updated_at = now() WHERE id = 1');
+        }
+        return true;
+      });
     },
 
-    async markSyncDone({ queueId, appointmentId, googleEventId }) {
-      await execute(pool, `
-        UPDATE appointments
-        SET google_event_id = ?, google_sync_status = 'synced', updated_at = now()
-        WHERE id = ?
-      `, [googleEventId, appointmentId]);
-      await execute(pool, `
-        UPDATE calendar_sync_queue
-        SET status = 'done', attempts = attempts + 1, last_error = NULL, processed_at = now()
-        WHERE id = ?
-      `, [queueId]);
-      await execute(pool, 'UPDATE google_calendar_settings SET last_sync_at = now(), updated_at = now() WHERE id = 1');
-    },
-
-    markSyncFailed({ queueId, error }) {
+    markSyncFailed({ queueId, leaseToken, error }) {
       return execute(pool, `
         UPDATE calendar_sync_queue
         SET status = CASE WHEN attempts >= 2 THEN 'failed' ELSE 'retry' END,
             attempts = attempts + 1,
             last_error = ?,
-            processed_at = now()
-        WHERE id = ?
-      `, [error, queueId]);
+            processed_at = now(),
+            lease_token = NULL, lease_until = clock_timestamp() + interval '1 minute'
+        WHERE id = ? AND lease_token = ?
+      `, [error, queueId, leaseToken]);
     },
 
     async appointmentIdByGoogleEventId(googleEventId) {

@@ -106,16 +106,14 @@ test('record debt payment endpoint appends one payment part without replacing hi
   const appendPaymentRoute = serverSource.match(/app\.post\('\/api\/records\/:id\/payment-parts'[\s\S]*?\n\}\);/)?.[0] || '';
   assert.match(serverSource, /paymentPartAppendSchema/);
   assert.match(serverSource, /app\.post\('\/api\/records\/:id\/payment-parts'/);
-  assert.match(recordsRepoSource, /appendPaymentPart\(\{ payment, visitRecordId, patientId, paymentPart, paymentSummary, currency \}\)/);
+  assert.match(recordsRepoSource, /savePaymentChange\(\{ payment, visitRecordId, patientId, paymentParts, paymentSummary, currency \}\)/);
   assert.match(recordsRepoSource, /paymentPartInsertSql\(\), paymentPartParams/);
-  assert.doesNotMatch(recordsRepoSource.match(/appendPaymentPart[\s\S]*?deleteRecord/)?.[0] || '', /DELETE FROM payment_parts/);
+  assert.doesNotMatch(recordsRepoSource, /DELETE FROM payment_parts/);
   assert.match(appendPaymentRoute, /financialPayments\.appendVisitPayment/);
   assert.match(financialPaymentServiceSource, /currentDebt <= 0/);
   assert.match(financialPaymentServiceSource, /Poseta nema dug za dodatnu uplatu/);
-  assert.match(financialPaymentServiceSource, /existingParts/);
-  assert.match(financialPaymentServiceSource, /const allParts = \[\.\.\.existingParts, paymentPart\]/);
-  assert.match(financialPaymentServiceSource, /records\.appendPaymentPart/);
-  assert.doesNotMatch(appendPaymentRoute, /recordsPaymentsRepo\.upsertPayment/);
+  assert.match(financialPaymentServiceSource, /paymentParts: \[\.\.\.parts, paymentPart\]/);
+  assert.match(financialPaymentServiceSource, /records\.savePaymentChange/);
 });
 
 test('record payment summary ignores sub-dinar currency rounding residue', () => {

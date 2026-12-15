@@ -72,7 +72,7 @@ for (const viewport of VIEWPORTS) {
 
     await page.goto("/src/pages/new-entry.html");
     await expect(page.locator(".entry-step-strip")).toBeVisible();
-    await expect(page.locator(".ortomapa")).toBeVisible();
+    await expect(page.locator(".ortomapa:visible")).toBeVisible();
     await expectNoPageOverflow(page);
 
     await page.goto("/src/pages/all-records.html");

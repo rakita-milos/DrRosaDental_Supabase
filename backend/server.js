@@ -23,7 +23,7 @@ const { createPatientDocumentsRepository } = require('./db/patient-documents');
 const { createRecordsPaymentsRepository } = require('./db/records-payments');
 const { createCalendarRepository } = require('./db/calendar');
 const { createDirectorReportsRepository } = require('./db/director-reports');
-const { buildFinancialReport, buildProceduresReport } = require('./services/financial-report-service');
+const { buildFinancialReport, buildProceduresReport, buildMonthlyReport } = require('./services/financial-report-service');
 const { createDirectorAdminRepository } = require('./db/director-admin');
 const { createClinicalRepository } = require('./db/clinical');
 const { createBillingRepository } = require('./db/billing');
@@ -39,7 +39,7 @@ const {
   isAppointmentOverlapConstraintError,
   sendAppointmentConflictError
 } = require('./services/appointment-service');
-const { createGoogleCalendarSyncService } = require('./services/google-calendar-sync-service');
+const { createGoogleCalendarSyncService, syncCalendarEvent } = require('./services/google-calendar-sync-service');
 const { createDocumentStorage, normalizeDriver } = require('./services/document-storage-service');
 const { clinicDateFromInstant } = require('./utils/clinic-time');
 const { DEFAULT_RSD_RATES } = require('./utils/currency-rates');
@@ -382,6 +382,26 @@ async function ensureRuntimeReady() {
     });
   }
   return runtimeReadyPromise;
+}
+
+async function checkReadiness() {
+  let deadline;
+  try {
+    const timeout = new Promise(resolve => { deadline = setTimeout(() => resolve(null), 2000); });
+    const probe = pgPool.query({
+      text: `SELECT p.revision, pp.use_actual_payment_date, pp.receipt_shift, cash.revision AS cash_revision, q.lease_token,
+        EXISTS (SELECT FROM pg_trigger WHERE tgrelid = 'app.appointments'::regclass
+          AND tgname = 'trg_prevent_appointment_overlap' AND tgenabled IN ('O', 'A')) AS overlap_guard
+        FROM (VALUES (1)) AS probe(n)
+        LEFT JOIN app.payments p ON false LEFT JOIN app.payment_parts pp ON false
+        LEFT JOIN app.daily_cash_reports cash ON false LEFT JOIN app.calendar_sync_queue q ON false`,
+      query_timeout: 2000
+    });
+    const result = await Promise.race([probe, timeout]);
+    return result?.rows[0]?.overlap_guard === true;
+  } finally {
+    clearTimeout(deadline);
+  }
 }
 
 app.use('/api', async (_req, res, next) => {
@@ -1077,13 +1097,6 @@ function serializeUserSecurity(user) {
   };
 }
 
-function legalExportRows(table, limit) {
-  return directorReports.legalExportRows(table, limit);
-}
-
-function legalExportCount(table) {
-  return directorReports.legalExportCount(table);
-}
 
 function cleanText(value, { max = 255, required = false } = {}) {
   if (value === undefined || value === null) {
@@ -1255,6 +1268,7 @@ async function normalizePaymentPart(part, currencyRepository = directorAdmin) {
     exchangeRateToRsd: rate,
     amountRsd: roundMoney(amount * rate),
     paymentMethod: cleanText(part.paymentMethod || part.payment_method, { max: 80 }),
+    receiptShift: cleanText(part.receiptShift, { max: 80 }) || null,
     paymentDate: cleanText(part.paymentDate || part.payment_date || todayIsoDate(), { max: 20 }),
     notes: cleanText(part.notes, { max: 1000 })
   };
@@ -1280,12 +1294,15 @@ async function normalizedPaymentParts(record, currencyRepository = directorAdmin
   }, currencyRepository)];
 }
 
-async function calculatePaymentSummary({ amount, currency, paymentParts, paymentStatus }, currencyRepository = directorAdmin) {
+async function calculatePaymentSummary({ amount, currency, paymentParts, paymentStatus }, currencyRepository = directorAdmin, { rejectOverpayment = false } = {}) {
   const total = money(amount);
   const recordCurrency = normalizeCurrency(currency);
   const recordRate = await exchangeRateToRsd(recordCurrency, currencyRepository);
   const totalRsd = total * recordRate;
   const paidRsd = paymentParts.reduce((sum, part) => sum + Number(part.amountRsd || 0), 0);
+  if (rejectOverpayment && paidRsd > totalRsd + PAYMENT_ROUNDING_TOLERANCE_RSD) {
+    throw Object.assign(new Error('Ukupan iznos ne može biti manji od evidentiranih uplata.'), { status: 400 });
+  }
   const paidInRecordCurrency = roundMoney(recordRate > 0 ? paidRsd / recordRate : paidRsd);
   const debtRsd = Math.max(0, totalRsd - paidRsd);
   const debtInRecordCurrency = debtRsd <= PAYMENT_ROUNDING_TOLERANCE_RSD
@@ -1403,10 +1420,9 @@ function appointmentById(id) {
 }
 
 function googleCalendarEventPayload(appointment, settings) {
-  const patient = cleanText(appointment.patient_name || 'Pacijent', { max: 255 }) || 'Pacijent';
   const payload = {
-    summary: `${appointment.procedure_name || 'Termin'} - ${patient}`,
-    description: appointment.notes || '',
+    summary: 'Termin',
+    description: '',
     start: { dateTime: appointment.starts_at },
     end: { dateTime: appointment.ends_at },
     extendedProperties: {
@@ -1495,7 +1511,7 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 10000) {
   }
 }
 
-async function callGoogleCalendar(settings, method, path, payload) {
+async function callGoogleCalendar(settings, method, path, payload, timeoutMs) {
   const token = await googleAccessToken(settings);
   if (!token) throw new Error('Google OAuth is not connected.');
   const response = await fetchWithTimeout(`https://www.googleapis.com/calendar/v3${path}`, {
@@ -1505,7 +1521,7 @@ async function callGoogleCalendar(settings, method, path, payload) {
       'Content-Type': 'application/json'
     },
     body: payload ? JSON.stringify(payload) : undefined
-  });
+  }, timeoutMs);
   if (response.status === 204) return {};
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
@@ -1748,43 +1764,46 @@ async function doctorFromGoogleTitle(event) {
   return matches.length === 1 ? matches[0] : null;
 }
 
-async function queueCalendarSync(appointmentId, action) {
-  await calendarRepo.queueCalendarSync({ appointmentId, action });
-}
-
-async function processCalendarSyncRed({ limit = 10 } = {}) {
+async function processCalendarSyncRed({ limit = 10, timeBudgetMs = 10000 } = {}) {
+  const deadline = Date.now() + timeBudgetMs;
   const settings = await calendarRepo.googleSettings();
-  const rows = await calendarRepo.pendingSyncQueue(limit);
-
   let processed = 0;
-  for (const item of rows) {
+  if (!settings?.sync_enabled) return processed;
+  for (let index = 0; index < limit && Date.now() < deadline; index++) {
+    const leaseToken = crypto.randomUUID();
+    const item = await calendarRepo.claimCalendarSync(leaseToken);
+    if (!item) break;
+    const claim = { leaseToken, queueId: item.id, appointmentId: item.appointment_id };
     try {
-      if (!settings?.sync_enabled || !settings.connected_email || !settings.calendar_id) {
-        await calendarRepo.markSyncSkipped({ queueId: item.id, appointmentId: item.appointment_id, error: 'Google Calendar account or calendar is not configured.' });
+      if (!settings.connected_email || !settings.calendar_id) {
+        await calendarRepo.finishCalendarSync({ ...claim, skippedReason: 'Google Calendar account or calendar is not configured.' });
         continue;
       }
-
-      const calendarId = encodeURIComponent(settings.calendar_id);
-      const eventPayload = googleCalendarEventPayload(item, settings);
-      const labelQuery = eventPayload.eventLabelId ? '?eventLabelVersion=1' : '';
-      let googleEventId = item.google_event_id;
-      if (item.action === 'create_google_event' || !googleEventId) {
-        const event = await callGoogleCalendar(settings, 'POST', `/calendars/${calendarId}/events${labelQuery}`, eventPayload);
-        googleEventId = event.id;
-      } else if (item.action === 'delete_google_event' || item.action === 'cancel_google_event') {
-        await callGoogleCalendar(settings, 'DELETE', `/calendars/${calendarId}/events/${encodeURIComponent(googleEventId)}`);
-      } else {
-        const event = await callGoogleCalendar(settings, 'PATCH', `/calendars/${calendarId}/events/${encodeURIComponent(googleEventId)}${labelQuery}`, eventPayload);
-        googleEventId = event.id || googleEventId;
-      }
-      await calendarRepo.markSyncDone({ queueId: item.id, appointmentId: item.appointment_id, googleEventId });
-      processed += 1;
+      const googleEventId = await syncCalendarEvent({
+        item,
+        calendarId: settings.calendar_id,
+        payload: googleCalendarEventPayload(item, settings),
+        call(method, path, payload) {
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) throw new Error('Google Calendar sync time budget exceeded.');
+          return callGoogleCalendar(settings, method, path, payload, Math.min(5000, remaining));
+        }
+      });
+      if (await calendarRepo.finishCalendarSync({
+        ...claim, googleEventId, deleteCancelled: item.action === 'delete_google_event'
+      })) processed += 1;
     } catch (error) {
-      await calendarRepo.markSyncFailed({ queueId: item.id, error: cleanText(error.message, { max: 500 }) });
+      await calendarRepo.markSyncFailed({ ...claim, error: cleanText(error.message, { max: 500 }) });
     }
   }
 
   return processed;
+}
+
+function processCommittedCalendarChanges() {
+  return processCalendarSyncRed({ limit: 1, timeBudgetMs: 5000 }).catch(error => {
+    console.error('Calendar queue processing:', error.message);
+  });
 }
 
 async function googleEventAppointmentId(event) {
@@ -1890,6 +1909,15 @@ async function patientMatchForGoogleEvent(event, googleEventType = 'appointment'
       status: 'manual',
       note: 'Pacijent je rucno izabran i Google sync ga ne menja.',
       locked: true,
+      googleTitle
+    };
+  }
+  if (current && event?.extendedProperties?.private?.drrosaSource === 'drrosa') {
+    return {
+      patientId: current.patient_id,
+      status: current.google_patient_match_status,
+      note: current.google_patient_match_note,
+      locked: false,
       googleTitle
     };
   }
@@ -2107,11 +2135,11 @@ async function updateAppointmentFromGoogleEvent(event, colorContext) {
   const warningCode = combineGoogleWarningCodes(times.warningCode, doctorChoice.warningCode, chairChoice.warningCode, doctorOverlap ? 'doctor_conflict' : null);
 
   const isDrRosaEvent = event?.extendedProperties?.private?.drrosaSource === 'drrosa';
-  const procedureName = googleEventProcedureName(event, current.procedure_name);
   const baseNotes = isDrRosaEvent
-    ? cleanText(event.description, { max: 2000 })
+    ? current.notes
     : googleNotesForEvent(event, times.googleEventType);
-  const notes = appendGoogleWarning(baseNotes, warning);
+  const procedureName = isDrRosaEvent ? current.procedure_name : googleEventProcedureName(event, current.procedure_name);
+  const notes = isDrRosaEvent ? baseNotes : appendGoogleWarning(baseNotes, warning);
   const status = normalizeAppointmentStatus(current.status);
   const changed = current.starts_at !== times.startsAt
     || current.ends_at !== times.endsAt
@@ -2585,7 +2613,7 @@ function serializeDocument(row) {
     toothNumber: row.tooth_number || '',
     acquisitionDate: row.acquisition_date || '',
     dicomStudyUid: row.dicom_study_uid || '',
-    aiFindings: row.ai_findings ? safeJsonParse(row.ai_findings, []) : [],
+    aiFindings: [],
     claimAttachmentReady: Boolean(row.claim_attachment_ready),
     createdAt: row.created_at
   };
@@ -3289,28 +3317,8 @@ app.put('/api/documents/:id/imaging', authenticateToken, requirePermission('docu
   }
 });
 
-app.post('/api/documents/:id/imaging/analyze', authenticateToken, requirePermission('documents:write'), async (req, res) => {
-  try {
-    const documentId = positiveInteger(req.params.id);
-    const current = await patientDocumentsRepo.findActiveById(documentId);
-    if (!current) return res.status(404).json({ error: 'Document not found' });
-    const findings = [
-      {
-        type: current.document_type === 'ortopan' ? 'panoramic_review' : 'radiology_review',
-        severity: current.tooth_number ? 'medium' : 'low',
-        toothNumber: current.tooth_number || '',
-        note: current.tooth_number
-          ? `AI preliminarno oznacava snimak za zub ${current.tooth_number}; potrebno je klinicko potvrdjivanje.`
-          : 'AI preliminarni pregled nije pronasao hitnu oznaku; potrebno je klinicko potvrdjivanje.'
-      }
-    ];
-    const updated = await patientDocumentsRepo.saveAiFindings(documentId, JSON.stringify(findings));
-    await auditLog({ userId: req.user.id, action: 'imaging_ai_reviewed', entityType: 'document', entityId: documentId, req });
-    res.json(serializeDocument(updated));
-  } catch (error) {
-    console.error('Analyze imaging error:', error);
-    res.status(500).json({ error: 'AI analiza nije uspela.' });
-  }
+app.post('/api/documents/:id/imaging/analyze', authenticateToken, requirePermission('documents:write'), (_req, res) => {
+  res.status(501).json({ error: 'Automatska analiza snimka nije dostupna. Snimak pregleda lekar.' });
 });
 
 // ============ VISIT RECORDS ENDPOINTS ============
@@ -3368,6 +3376,8 @@ async function hydrateVisitRecords(records, repository = recordsPaymentsRepo) {
       amountRsd: Number(part.amount_rsd || 0),
       paymentMethod: part.payment_method || '',
       paymentDate: part.payment_date || '',
+      useActualPaymentDate: part.use_actual_payment_date,
+      receiptShift: part.receipt_shift,
       notes: part.notes || ''
     }));
     const amountPaid = Number(record.amount_paid || inferredPaid || 0);
@@ -3395,7 +3405,10 @@ function paymentHistoryPart(part, record) {
     exchangeRateToRsd,
     amountRsd,
     paymentMethod: part.paymentMethod || part.payment_method || '',
-    paymentDate: record.visit_date || record.lastVisit || part.paymentDate || part.payment_date || ''
+    useActualPaymentDate: Boolean(part.useActualPaymentDate),
+    paymentDate: part.useActualPaymentDate
+      ? part.paymentDate
+      : record.visit_date || record.lastVisit || part.paymentDate || part.payment_date || ''
   };
 }
 
@@ -3511,18 +3524,23 @@ app.get('/api/records/:id', authenticateToken, requirePermission('records:read')
   }
 });
 
-async function insertRecordTransaction(record) {
+async function insertRecordTransaction(record, client = null) {
   const patientId = positiveInteger(record.patient_id);
   const doctorId = positiveInteger(record.doctor_id);
-  const paymentParts = await normalizedPaymentParts(record);
-  const totalAmount = await totalAmountForPayment(record, paymentParts, record.currency);
+  const currencyRepository = client ? createDirectorAdminRepository({ pgPool: client }) : directorAdmin;
+  const records = client ? createRecordsPaymentsRepository({ pgPool: client, inTransaction: true }) : recordsPaymentsRepo;
+  const paymentParts = await normalizedPaymentParts(record, currencyRepository);
+  for (const part of paymentParts) {
+    if (!part.receiptShift && part.paymentDate === record.visit_date) part.receiptShift = record.shift || null;
+  }
+  const totalAmount = await totalAmountForPayment(record, paymentParts, record.currency, currencyRepository);
   const summary = await calculatePaymentSummary({
     amount: totalAmount,
     currency: record.currency,
     paymentParts,
     paymentStatus: record.payment_status
-  });
-  return recordsPaymentsRepo.createRecord({
+  }, currencyRepository);
+  return records.createRecord({
     record: {
       patientId,
       doctorId,
@@ -3597,38 +3615,12 @@ app.put('/api/records/:id', authenticateToken, requirePermission('records:write'
         await records.replaceTreatments(recordId, normalizedTreatments({ ...data, ...req.body }));
       }
 
-      if (
-        req.body.amount !== undefined
-        || req.body.amount_paid !== undefined
-        || req.body.amountPaid !== undefined
-        || req.body.currency !== undefined
-        || req.body.payment_status !== undefined
-        || req.body.paymentParts !== undefined
-        || req.body.payment_parts !== undefined
-      ) {
-        const payment = await records.findPaymentByVisitRecordId(recordId);
-        const patientId = payment?.patient_id || current.patient_id;
-        const amount = req.body.amount ?? payment?.amount ?? 0;
-        const currency = req.body.currency ?? payment?.currency ?? 'RSD';
-        const paymentParts = await normalizedPaymentParts({
-          ...req.body,
-          amount_paid: req.body.amount_paid ?? req.body.amountPaid ?? payment?.amount_paid ?? 0,
-          currency
-        }, currencyRepository);
-        const summary = await calculatePaymentSummary({
-          amount: await totalAmountForPayment({ ...req.body, amount }, paymentParts, currency, currencyRepository),
-          currency,
-          paymentParts,
-          paymentStatus: req.body.payment_status ?? payment?.payment_status
-        }, currencyRepository);
-        await records.upsertPayment({
-          visitRecordId: recordId,
-          patientId,
-          payment,
-          paymentSummary: summary,
-          paymentParts,
-          currency: normalizeCurrency(currency)
-        });
+      const paymentFields = [
+        'paymentRevision', 'totalAmount', 'total_amount', 'currency', 'paymentParts', 'payment_parts',
+        'amount', 'amount_paid', 'amountPaid', 'payment_status'
+      ];
+      if (paymentFields.some(field => req.body[field] !== undefined)) {
+        await financialPayments.updateVisitPayment({ records, current, payload: req.body, currencyRepository });
       }
 
     });
@@ -3636,7 +3628,7 @@ app.put('/api/records/:id', authenticateToken, requirePermission('records:write'
     res.json({ id: recordId, message: 'Record updated successfully' });
   } catch (error) {
     console.error('Update record error:', error);
-    res.status(error.status || 500).json({ error: error.status ? error.message : 'Server error' });
+    res.status(error.status || 500).json({ error: error.status ? error.message : 'Server error', code: error.code });
   }
 });
 
@@ -3702,12 +3694,12 @@ app.post('/api/appointments', authenticateToken, requirePermission('calendar:wri
       return res.status(409).json({ error: 'Termin se preklapa sa postojećim zakazivanjem.', conflict });
     }
 
-    const appointmentId = await calendarRepo.createAppointment({
-      ...appointment,
-      userId: req.user.id
+    const appointmentId = await calendarRepo.withAppointmentMutation(async calendar => {
+      const id = await calendar.createAppointment({ ...appointment, userId: req.user.id });
+      await calendar.queueCalendarSync({ appointmentId: id, action: 'create_google_event' });
+      return id;
     });
-    await queueCalendarSync(appointmentId, 'create_google_event');
-    processCalendarSyncRed({ limit: 5 });
+    await processCommittedCalendarChanges();
     res.status(201).json(serializeAppointment(await appointmentById(appointmentId)));
   } catch (error) {
     if (isAppointmentOverlapConstraintError(error)) return sendAppointmentConflictError(res);
@@ -3729,13 +3721,17 @@ app.put('/api/appointments/:id', authenticateToken, requirePermission('calendar:
       return res.status(409).json({ error: 'Termin se preklapa sa postojećim zakazivanjem.', conflict });
     }
 
-    await calendarRepo.updateAppointment(current.id, {
-      ...appointment,
-      lockPatientMatch: Boolean(current.google_event_id) && String(current.patient_id) !== String(appointment.patientId),
-      userId: req.user.id
-    }, current.status);
-    await queueCalendarSync(current.id, appointment.status === 'cancelled' ? 'cancel_google_event' : 'update_google_event');
-    processCalendarSyncRed({ limit: 5 });
+    await calendarRepo.withAppointmentMutation(async calendar => {
+      await calendar.updateAppointment(current.id, {
+        ...appointment,
+        lockPatientMatch: Boolean(current.google_event_id) && String(current.patient_id) !== String(appointment.patientId),
+        userId: req.user.id
+      }, current.status);
+      await calendar.queueCalendarSync({
+        appointmentId: current.id, action: appointment.status === 'cancelled' ? 'cancel_google_event' : 'update_google_event'
+      });
+    });
+    await processCommittedCalendarChanges();
     res.json(serializeAppointment(await appointmentById(current.id)));
   } catch (error) {
     if (isAppointmentOverlapConstraintError(error)) return sendAppointmentConflictError(res);
@@ -3749,11 +3745,16 @@ app.patch('/api/appointments/:id/status', authenticateToken, requirePermission('
     const current = await appointmentById(req.params.id);
     if (!current) return res.status(404).json({ error: 'Appointment not found' });
     const status = normalizeAppointmentStatus(req.body.status);
-    await calendarRepo.updateAppointmentStatus({ id: current.id, oldStatus: current.status, status, userId: req.user.id });
-    await queueCalendarSync(current.id, status === 'cancelled' ? 'cancel_google_event' : 'update_google_event');
-    processCalendarSyncRed({ limit: 5 });
+    await calendarRepo.withAppointmentMutation(async calendar => {
+      await calendar.updateAppointmentStatus({ id: current.id, oldStatus: current.status, status, userId: req.user.id });
+      await calendar.queueCalendarSync({
+        appointmentId: current.id, action: status === 'cancelled' ? 'cancel_google_event' : 'update_google_event'
+      });
+    });
+    await processCommittedCalendarChanges();
     res.json(serializeAppointment(await appointmentById(current.id)));
   } catch (error) {
+    if (isAppointmentOverlapConstraintError(error)) return sendAppointmentConflictError(res);
     console.error('Update appointment status error:', error);
     res.status(500).json({ error: 'Server error' });
   }
@@ -3763,14 +3764,22 @@ app.delete('/api/appointments/:id', authenticateToken, requirePermission('calend
   try {
     const current = await appointmentById(req.params.id);
     if (!current) return res.status(404).json({ error: 'Appointment not found' });
-    if (req.query.hard === '1') {
-      await calendarRepo.deleteAppointment(current.id);
-      return res.json({ id: Number(current.id), message: 'Appointment deleted successfully' });
-    }
-    await calendarRepo.cancelAppointment({ id: current.id, userId: req.user.id });
-    await queueCalendarSync(current.id, 'cancel_google_event');
-    processCalendarSyncRed({ limit: 5 });
-    res.json({ id: Number(current.id), message: 'Appointment cancelled successfully' });
+    const hard = req.query.hard === '1';
+    const pending = await calendarRepo.withAppointmentMutation(async calendar => {
+      await calendar.cancelAppointment({ id: current.id, userId: req.user.id });
+      const state = await calendar.queueCalendarSync({
+        appointmentId: current.id, action: hard ? 'delete_google_event' : 'cancel_google_event'
+      });
+      if (hard && state === 'skipped') await calendar.deleteAppointment(current.id);
+      return state === 'pending';
+    });
+    if (pending) await processCommittedCalendarChanges();
+    const deferred = hard && pending && Boolean(await appointmentById(current.id));
+    res.json({
+      id: Number(current.id),
+      message: deferred ? 'Termin je otkazan i čeka potvrdu brisanja u Google Calendar-u.'
+        : hard ? 'Appointment deleted successfully' : 'Appointment cancelled successfully'
+    });
   } catch (error) {
     console.error('Delete appointment error:', error);
     res.status(500).json({ error: 'Server error' });
@@ -3779,29 +3788,31 @@ app.delete('/api/appointments/:id', authenticateToken, requirePermission('calend
 
 app.post('/api/appointments/:id/create-visit', authenticateToken, requirePermission('calendar:write'), requirePermission('records:write'), async (req, res) => {
   try {
-    const appointment = await appointmentById(req.params.id);
-    if (!appointment) return res.status(404).json({ error: 'Appointment not found' });
-    if (appointment.visit_record_id) {
-      return res.status(409).json({ error: 'Visit already exists for this appointment', visitRecordId: appointment.visit_record_id });
-    }
-
-    const visitId = await insertRecordTransaction({
-      patient_id: appointment.patient_id,
-      doctor_id: appointment.doctor_id,
-      visit_date: clinicDateFromInstant(appointment.starts_at),
-      procedure: appointment.procedure_name,
-      status: 'Završeno',
-      notes: appointment.notes || `Termin ${appointment.starts_at}`,
-      amount: req.body.amount || 0,
-      currency: req.body.currency || 'RSD',
-      payment_status: req.body.payment_status || 'Plaćeno',
-      shift: req.body.shift || 'Prva smena',
-      treatments: req.body.treatments || {}
+    const result = await calendarRepo.withAppointmentMutation(async (calendar, client) => {
+      const appointment = await calendar.lockAppointmentById(positiveInteger(req.params.id));
+      if (!appointment) return { status: 404, body: { error: 'Appointment not found' } };
+      if (appointment.visit_record_id) {
+        return { status: 409, body: { error: 'Visit already exists for this appointment', visitRecordId: appointment.visit_record_id } };
+      }
+      const visitId = await insertRecordTransaction({
+        patient_id: appointment.patient_id,
+        doctor_id: appointment.doctor_id,
+        visit_date: clinicDateFromInstant(appointment.starts_at),
+        procedure: appointment.procedure_name,
+        status: 'Završeno',
+        notes: appointment.notes || `Termin ${appointment.starts_at}`,
+        amount: req.body.amount || 0,
+        currency: req.body.currency || 'RSD',
+        payment_status: req.body.payment_status || 'Plaćeno',
+        shift: req.body.shift || 'Prva smena',
+        treatments: req.body.treatments || {}
+      }, client);
+      await calendar.completeAppointment({ id: appointment.id, visitRecordId: visitId, oldStatus: appointment.status, userId: req.user.id });
+      await calendar.queueCalendarSync({ appointmentId: appointment.id, action: 'update_google_event' });
+      return { status: 201, body: { id: visitId, appointmentId: appointment.id, message: 'Visit created from appointment' } };
     });
-    await calendarRepo.completeAppointment({ id: appointment.id, visitRecordId: visitId, oldStatus: appointment.status, userId: req.user.id });
-    await queueCalendarSync(appointment.id, 'update_google_event');
-    processCalendarSyncRed({ limit: 5 });
-    res.status(201).json({ id: visitId, appointmentId: appointment.id, message: 'Visit created from appointment' });
+    if (result.status === 201) await processCommittedCalendarChanges();
+    res.status(result.status).json(result.body);
   } catch (error) {
     console.error('Create visit from appointment error:', error);
     res.status(500).json({ error: 'Server error' });
@@ -3918,7 +3929,8 @@ app.post('/api/public/booking', publicBookingWriteLimiter, requirePublicBookingE
     const conflict = await appointmentService.conflict({ doctorId, chairId, startsAt, endsAt });
     if (conflict) return res.status(409).json({ error: 'Termin vise nije slobodan.' });
 
-    const responsePayload = await calendarRepo.createPublicBooking({
+    const responsePayload = await calendarRepo.withAppointmentMutation(async calendar => {
+      const bookingResult = await calendar.createPublicBooking({
       patient: { firstName, lastName, email, phone },
       appointment: {
         doctorId,
@@ -3930,13 +3942,15 @@ app.post('/api/public/booking', publicBookingWriteLimiter, requirePublicBookingE
         durationMinutes: duration,
         notes: notesResult.value
       },
-      booking: { notes: notesResult.value }
+        booking: { notes: notesResult.value }
+      });
+      await calendar.queueCalendarSync({ appointmentId: bookingResult.appointmentId, action: 'create_google_event' });
+      return bookingResult;
     });
-    await queueCalendarSync(responsePayload.appointmentId, 'create_google_event');
-
-    processCalendarSyncRed({ limit: 5 });
+    await processCommittedCalendarChanges();
     res.status(201).json(responsePayload);
   } catch (error) {
+    if (isAppointmentOverlapConstraintError(error)) return sendAppointmentConflictError(res);
     console.error('Public booking create error:', error);
     res.status(500).json({ error: 'Termin nije zakazan.' });
   }
@@ -4691,27 +4705,8 @@ app.post('/api/patients/:id/insurance-claims', authenticateToken, requirePermiss
   }
 });
 
-app.post('/api/insurance-claims/:id/check-eligibility', authenticateToken, requirePermission('billing:write'), async (req, res) => {
-  try {
-    const claimId = positiveInteger(req.params.id);
-    const claim = await billingRepo.findClaim(claimId);
-    if (!claim) return res.status(404).json({ error: 'Insurance claim not found' });
-    const status = claim.policy_number ? 'active' : 'manual_review';
-    const note = status === 'active'
-      ? `Eligibility active for ${claim.provider}.`
-      : 'Nedostaje broj polise; potrebna rucna provera.';
-    const updated = await billingRepo.updateEligibility({
-      claimId,
-      status,
-      note,
-      payerControlNumber: `ELG-${claimId}-${Date.now()}`
-    });
-    await auditLog({ userId: req.user.id, action: 'insurance_eligibility_checked', entityType: 'insurance_claim', entityId: claimId, req });
-    res.json(await serializeClaim(updated));
-  } catch (error) {
-    console.error('Eligibility check error:', error);
-    res.status(500).json({ error: 'Eligibility provera nije uspela.' });
-  }
+app.post('/api/insurance-claims/:id/check-eligibility', authenticateToken, requirePermission('billing:write'), (_req, res) => {
+  res.status(501).json({ error: 'Podobnost proverite direktno kod osiguravača.' });
 });
 
 app.post('/api/insurance-claims/:id/attachments', authenticateToken, requirePermission('billing:write'), async (req, res) => {
@@ -4741,25 +4736,8 @@ app.post('/api/insurance-claims/:id/attachments', authenticateToken, requirePerm
   }
 });
 
-app.post('/api/insurance-claims/:id/submit', authenticateToken, requirePermission('billing:write'), async (req, res) => {
-  try {
-    const claimId = positiveInteger(req.params.id);
-    const claim = await billingRepo.findClaim(claimId);
-    if (!claim) return res.status(404).json({ error: 'Insurance claim not found' });
-    const attachmentCount = await billingRepo.attachmentCount(claimId);
-    const clearinghouseRef = cleanText(req.body.clearinghouseRef || req.body.clearinghouse_ref, { max: 120 }) || `CH-${claimId}-${Date.now()}`;
-    const updated = await billingRepo.submitClaim({
-      claimId,
-      submittedAt: new Date().toISOString(),
-      clearinghouseRef,
-      notes: cleanText(req.body.notes || `Poslato sa ${attachmentCount} priloga.`, { max: 2000 })
-    });
-    await auditLog({ userId: req.user.id, action: 'insurance_claim_submitted', entityType: 'insurance_claim', entityId: claimId, req });
-    res.json(await serializeClaim(updated));
-  } catch (error) {
-    console.error('Submit claim error:', error);
-    res.status(500).json({ error: 'Claim nije poslat.' });
-  }
+app.post('/api/insurance-claims/:id/submit', authenticateToken, requirePermission('billing:write'), (_req, res) => {
+  res.status(501).json({ error: 'Zahtev pošaljite direktno osiguravaču.' });
 });
 
 app.post('/api/insurance-claims/:id/era', authenticateToken, requirePermission('billing:write'), validateBody(insuranceEraSchema), async (req, res) => {
@@ -4924,7 +4902,8 @@ app.put('/api/director/security/users/:id/permissions', authenticateToken, requi
 
 app.get('/api/director/legal-export', authenticateToken, requireDirector, requireDirectorPassword, async (req, res) => {
   try {
-    const limit = Math.min(5000, Math.max(1, Number(req.query.limit || 1000)));
+    const limit = req.query.limit === undefined ? null : positiveInteger(req.query.limit);
+    if (req.query.limit !== undefined && (!limit || limit > 5000)) return res.status(400).json({ error: 'Neispravan limit.' });
     const tables = {
       patients: 'patients',
       records: 'visit_records',
@@ -4936,57 +4915,27 @@ app.get('/api/director/legal-export', authenticateToken, requireDirector, requir
       clinicalNotes: 'clinical_notes',
       consents: 'patient_consents'
     };
-    const countEntries = await Promise.all(
-      Object.entries(tables).map(async ([key, table]) => [key, await legalExportCount(table)])
-    );
-    const counts = Object.fromEntries(countEntries);
-    const [
-      patients,
-      records,
-      documents,
-      invoices,
-      insuranceClaims,
-      clinicalChart,
-      clinicalNotes,
-      consents,
-      toothStates
-    ] = await Promise.all([
-      legalExportRows(tables.patients, limit),
-      legalExportRows(tables.records, limit),
-      legalExportRows(tables.documents, limit),
-      legalExportRows(tables.invoices, limit),
-      legalExportRows(tables.insuranceClaims, limit),
-      legalExportRows(tables.clinicalChart, limit),
-      legalExportRows(tables.clinicalNotes, limit),
-      legalExportRows(tables.consents, limit),
-      legalExportRows(tables.toothStates, limit)
-    ]);
-    await auditLog({ userId: req.user.id, action: 'legal_export_generated', entityType: 'legal_export', req, metadata: { limit } });
-    res.json({
-      generatedAt: new Date().toISOString(),
-      generatedBy: req.user.email,
-      meta: {
-        limit,
-        counts,
-        truncated: Object.fromEntries(Object.entries(counts).map(([key, count]) => [key, count > limit]))
-      },
+    const signal = new AbortController();
+    res.once('close', () => signal.abort());
+    const write = async chunk => {
+      signal.signal.throwIfAborted();
+      if (!res.write(chunk)) await require('node:events').once(res, 'drain', { signal: signal.signal });
+    };
+    res.type('json').set('Cache-Control', 'no-store');
+    const header = {
+      generatedAt: new Date().toISOString(), generatedBy: req.user.email,
       retentionPolicy: {
         patientRecords: 'Cuvati prema vazecim lokalnim zdravstvenim i poreskim propisima.',
         backups: 'Supabase PostgreSQL backup, periodicna provera restore postupka i ogranicen direktor pristup.'
-      },
-      patients,
-      records,
-      documents,
-      invoices,
-      insuranceClaims,
-      clinicalChart: clinicalChart.map(row => ({ ...row, surfaces: safeJsonParse(row.surfaces, []) })),
-      toothStates,
-      clinicalNotes,
-      consents
-    });
+      }
+    };
+    await write(JSON.stringify(header).slice(0, -1));
+    const meta = await directorReports.streamLegalExport(tables, limit, write);
+    await auditLog({ userId: req.user.id, action: 'legal_export_generated', entityType: 'legal_export', req, metadata: meta });
+    res.end(`,"meta":${JSON.stringify(meta)}}`);
   } catch (error) {
-    console.error('Pravno export error:', error);
-    res.status(500).json({ error: 'Pravno export nije napravljen.' });
+    if (res.headersSent) return res.destroy();
+    res.status(500).json({ error: 'Pravni izvoz nije završen.' });
   }
 });
 
@@ -5245,6 +5194,7 @@ app.get('/api/calendar-sync/google/cron', googleSyncLimiter, asyncRoute(async (r
   if (!googleCalendarCronAuthorized(req)) return res.status(401).json({ error: 'Unauthorized' });
   const result = { watch: null, step: null, started: null };
   const settings = await calendarRepo.googleSettings();
+  result.outboundProcessed = await processCalendarSyncRed({ limit: 5, timeBudgetMs: 3000 });
 
   if (googleWatchRequestReady(settings) && (settings.watch_status !== 'active' || googleWatchExpiringSoon(settings))) {
     try {
@@ -5458,6 +5408,17 @@ app.post('/api/director/google-calendar/test-sync', authenticateToken, requireDi
 
 // ============ DIRECTOR REPORTS ENDPOINTS ============
 
+app.get('/api/director/reports/summary', authenticateToken, requireDirector, async (_req, res) => {
+  try {
+    const asOf = todayIsoDate();
+    const summary = await directorReports.financialSummary(asOf);
+    res.json({ asOf, ...summary });
+  } catch (error) {
+    console.error('Financial summary error:', error);
+    res.status(500).json({ error: 'Finansijski pokazatelji nisu učitani.' });
+  }
+});
+
 app.get('/api/director/reports/financial', authenticateToken, requireDirector, async (_req, res) => {
   try {
     const data = await directorReports.financialReport();
@@ -5468,14 +5429,22 @@ app.get('/api/director/reports/financial', authenticateToken, requireDirector, a
   }
 });
 
+app.get('/api/director/reports/monthly', authenticateToken, requireDirector, async (req, res) => {
+  const year = Number(req.query.year);
+  if (!Number.isInteger(year) || year < 1900 || year > 9998) return res.status(400).json({ error: 'Neispravna godina.' });
+  try {
+    const data = await directorReports.monthlySnapshot(year);
+    res.json(buildMonthlyReport(data, todayIsoDate()));
+  } catch (error) {
+    res.status(error.status || 500).json({ error: error.status ? error.message : 'Mesečni izveštaj nije učitan.' });
+  }
+});
+
 app.get('/api/director/reports/patients', authenticateToken, requireDirector, async (_req, res) => {
   try {
-    const data = await directorReports.patientsReport();
-    res.json({
-      total: Number(data.total_patients || 0),
-      regular: Number(data.regular_patients || 0),
-      new: Number(data.new_patients || 0)
-    });
+    const rows = await directorReports.patientsReport();
+    const regular = rows.filter(row => row.visits > 1).length;
+    res.json({ total: rows.length, regular, new: rows.length - regular, patients: rows });
   } catch (error) {
     console.error('Patients report error:', error);
     res.status(500).json({ error: 'Server error' });
@@ -5937,7 +5906,7 @@ function currencyTotals(rows, currencies) {
 }
 
 async function paymentMethodCashMap() {
-  const rows = await directorAdmin.activePaymentMethods();
+  const rows = await directorAdmin.reportPaymentMethods();
   const map = new Map();
   rows.forEach(row => {
     const metadata = safeJsonParse(row.metadata, {});
@@ -5967,27 +5936,19 @@ function loadDailyCashReportLines(reportId) {
 async function buildManualLineRows({ report, currencies }) {
   const items = await cashReportItems();
   const existing = await loadDailyCashReportLines(report.id);
-  const byKey = new Map(existing.map(row => [`${row.item_value}|||${row.currency}`, row]));
-  return items.map(item => {
-    const metadata = item.metadata || {};
-    const lineType = ['inflow', 'outflow', 'info'].includes(metadata.lineType) ? metadata.lineType : 'outflow';
-    const amounts = zeroCurrencyMap(currencies);
-    const notes = {};
-    currencies.forEach(currency => {
-      const row = byKey.get(`${item.value}|||${currency}`);
-      if (row) {
-        amounts[currency] = Number(row.amount || 0);
-        if (row.notes) notes[currency] = row.notes;
-      }
-    });
-    return {
-      itemValue: item.value,
-      itemLabel: item.label,
-      lineType,
-      amounts,
-      notes
-    };
-  });
+  const byItem = new Map(items.map(item => [item.value, {
+    itemValue: item.value, itemLabel: item.label, lineType: item.metadata?.lineType || 'outflow',
+    amounts: zeroCurrencyMap(currencies), notes: {}
+  }]));
+  for (const row of existing) {
+    const line = byItem.get(row.item_value) || { itemValue: row.item_value, amounts: {}, notes: {} };
+    line.itemLabel = row.item_label;
+    line.lineType = row.line_type;
+    line.amounts[row.currency] = Number(row.amount);
+    if (row.notes) line.notes[row.currency] = row.notes;
+    byItem.set(row.item_value, line);
+  }
+  return [...byItem.values()];
 }
 
 function dailyCashAutoRows({ reportDate, shift }) {
@@ -6002,6 +5963,12 @@ async function buildDailyCashReport({ reportDate, shift, userId }) {
   const cashRows = paymentRows.filter(row => methods.get(row.payment_method)?.countsInCashRegister === true);
   const revenueRows = paymentRows.filter(row => methods.get(row.payment_method)?.countsAsRevenue !== false);
   const manualLines = await buildManualLineRows({ report, currencies });
+  const debts = await directorAdmin.dailyCashDebts({ reportDate, shift });
+  for (const code of [...paymentRows.map(row => row.currency), ...debts.map(row => row.currency), ...manualLines.flatMap(line => Object.keys(line.amounts))]) {
+    if (code && !currencies.includes(code)) currencies.push(code);
+  }
+  const nonCash = currencyTotals(paymentRows.filter(row => methods.has(row.payment_method) && !methods.get(row.payment_method).countsInCashRegister), currencies);
+  const unknownTender = currencyTotals(paymentRows.filter(row => !methods.has(row.payment_method)), currencies);
   const manualOutflow = zeroCurrencyMap(currencies);
   const manualInflow = zeroCurrencyMap(currencies);
 
@@ -6019,7 +5986,7 @@ async function buildDailyCashReport({ reportDate, shift, userId }) {
     remaining[currency] = roundMoney((cashIn[currency] || 0) + (manualInflow[currency] || 0) - (manualOutflow[currency] || 0));
   });
 
-  const debts = (await directorAdmin.dailyCashDebts({ reportDate, shift })).map(row => ({
+  const debtDetails = debts.map(row => ({
     patient: row.patient,
     procedure: row.procedure,
     shift: row.shift,
@@ -6030,19 +5997,23 @@ async function buildDailyCashReport({ reportDate, shift, userId }) {
   return {
     id: report.id,
     reportDate: report.report_date,
+    revision: report.revision,
     shift: report.shift,
     status: report.status,
     notes: report.notes || '',
     currencies,
     totals: {
       cashIn,
+      nonCash,
+      unknownTender,
       totalRevenue,
+      totalReceived: currencyTotals(paymentRows, currencies),
       manualInflow,
       manualOutflow,
       remaining
     },
     manualLines,
-    debts
+    debts: debtDetails
   };
 }
 
@@ -6061,46 +6032,31 @@ app.put('/api/director/daily-cash-report', authenticateToken, requireDirector, v
   try {
     const reportDate = normalizeReportDate(req.body.date || req.body.reportDate);
     const shift = cleanText(req.body.shift, { max: 80 }) || '';
-    const report = await ensureDailyCashReport({ reportDate, shift, userId: req.user.id });
-    if (report.status === 'locked') {
-      return res.status(409).json({ error: 'Dnevna kasa je zakljucana.' });
-    }
-
+    const reportId = req.body.reportId;
     const currencies = await reportCurrencies();
-    const allowedItems = new Map((await cashReportItems()).map(item => [item.value, item]));
-    const lines = Array.isArray(req.body.lines) ? req.body.lines : [];
+    const allowedItems = await buildManualLineRows({ report: { id: reportId }, currencies });
+    const byItem = new Map(allowedItems.map(item => [item.itemValue, item]));
     const rowsToSave = [];
-
-    lines.forEach(line => {
-      const itemValue = cleanText(line.itemValue || line.item_value, { max: 120, required: true });
-      const item = allowedItems.get(itemValue);
-      if (!item) return;
-      const metadata = item.metadata || {};
-      const lineType = ['inflow', 'outflow', 'info'].includes(metadata.lineType) ? metadata.lineType : 'outflow';
-      const amounts = line.amounts && typeof line.amounts === 'object' ? line.amounts : {};
-      currencies.forEach(currency => {
+    for (const line of req.body.lines) {
+      const item = byItem.get(line.itemValue || line.item_value);
+      if (!item) return res.status(409).json({ error: 'Stavka kase je promenjena. Ponovo učitajte izveštaj.' });
+      for (const [currency, amount] of Object.entries(line.amounts || {})) {
+        if (!currencies.includes(currency) && !(currency in item.amounts)) return res.status(400).json({ error: 'Nepoznata valuta.' });
+        const note = typeof line.notes === 'string' ? line.notes : line.notes?.[currency];
         rowsToSave.push({
-          itemValue: item.value,
-          itemLabel: item.label,
-          lineType,
-          currency,
-          amount: roundMoney(money(amounts[currency])),
-          notes: cleanText(line.notes?.[currency] || line.notes || '', { max: 1000 })
+          itemValue: item.itemValue, itemLabel: item.itemLabel, lineType: item.lineType, currency,
+          amount: roundMoney(amount), notes: note === undefined ? null : cleanText(note, { max: 1000 })
         });
-      });
-    });
-
+      }
+    }
     await directorAdmin.saveDailyCashReport({
-      reportId: report.id,
-      lines: rowsToSave,
-      notes: cleanText(req.body.notes, { max: 2000 }),
-      userId: req.user.id
+      reportId, reportDate, shift, revision: req.body.revision, lines: rowsToSave,
+      notes: req.body.notes === undefined ? null : cleanText(req.body.notes, { max: 2000 }), userId: req.user.id
     });
-
     res.json(await buildDailyCashReport({ reportDate, shift, userId: req.user.id }));
   } catch (error) {
-    console.error('Save daily cash report error:', error);
-    res.status(500).json({ error: 'Dnevna kasa nije sacuvana.' });
+    if (!error.status) console.error('Save daily cash report error:', error);
+    res.status(error.status || 500).json({ error: error.status ? error.message : 'Dnevna kasa nije sačuvana.' });
   }
 });
 
@@ -6108,6 +6064,7 @@ const frontendRoot = path.resolve(__dirname, '..');
 registerSystemRoutes(app, {
   express,
   databaseClient: DB_CLIENT,
+  checkReadiness,
   frontendRoot,
   authenticateToken,
   requireDirector

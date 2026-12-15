@@ -1,10 +1,13 @@
 let cachedRecords = [];
-let currentReportExport = { title: "Direktor izveštaj", headers: [], rows: [] };
+const reportExports = {};
 let activeExcelSheet = "PAZARI";
 let codebookItems = [];
 let doctorAdminItems = [];
 let doctorGoogleColors = [];
 let currentDailyCashReport = null;
+let cashRequest = 0;
+let cashDirty = false;
+let pendingCashSave = null;
 let googleOAuthReconnectMode = false;
 const escapeHtml = window.DrRosaSecurity.escapeHtml;
 const escapeAttribute = window.DrRosaSecurity.escapeAttribute;
@@ -22,20 +25,6 @@ const EXCEL_ACTIVITY_SHEETS = [
   "Estetska stomatologija",
   "Okluzija i splint terapija"
 ];
-const EXCEL_SHEETS = ["PAZARI", ...EXCEL_ACTIVITY_SHEETS, "Troskovi", "Ukupno"];
-const EXCEL_CATEGORIES = {
-  "Pregledi i dijagnostika": ["Analiza snimka", "Pregled sa planom"],
-  "Preventivna stomatologija": ["Zalivanje fisura", "Pesikiranje zuba"],
-  "Konzervativna stomatologija": ["Kompozitna plomba I klasa", "Kompozitna plomba V klasa", "Kompozitna plomba II klasa", "Kompozitna plomba MOD", "Indirektno prekrivanje pulpe", "Amalgamska plomba", "Kompozitna nadogradnja zuba", "Kompozitni ispun na lecenom zubu / kom"],
-  Endodoncija: ["Lecenje zuba I faza", "Lecenje zuba II faza", "Lecenje zuba III faza", "Lecenje zuba", "Lecenje zuba - Ca kanalno punjenje", "Revizija", "Masinska endodoncija I faza", "Masinska endodoncija II faza", "Masinska endodoncija III faza", "Lecenje zuba - trepanacija komore i ekstirpacija pulpe / kom", "Interseansna medikacija kanala / kom", "Lecenje zuba - instrumentacija kanala - incizivi / kom", "Lecenje zuba - instrumentacija kanala - premolari / kom", "Lecenje zuba - instrumentacija kanala - molari / kom", "Lecenje zuba - opturacija kanala - premolari i incizivi / kom", "Lecenje zuba - opturacija kanala - molari / kom"],
-  "Decja stomatologija": ["Plomba na mlecnom zubu I klasa", "Plomba na mlecnom zubu II klasa", "Indirektno prekrivanje pulpe na mlecnom zubu", "Kompozitna plomba na mlecnom zubu", "Lecenje mlecnog zuba I faza", "Vadjenje mlecnog zuba"],
-  "Oralna hirurgija": ["Vadjenje zuba", "Komplikovano vadjenje"],
-  Parodontologija: ["Uklanjanje zubnog kamenca i uklanjanje mekih naslaga", "Uklanjanje zubnog kamenca i mekih naslaga sa ispiranjem dzepova", "Kiretaza parodontalnog dzepa", "Lasersko oblikovanje gingive", "Parodontoloska rezanj operacija / kom"],
-  Protetika: ["Metalni kocic", "Livena nadogradnja", "Skidanje stare krune po zubu", "Privremena krunica"],
-  "Estetska stomatologija": ["Fasete kompozitne", "Korekcija fasete", "Izbeljivanje zuba"],
-  "Okluzija i splint terapija": ["Sportski splint", "Splint terapija bruksizma"],
-  Troskovi: ["Doprinosi", "Anastasija plata", "dr Ljilja zarada", "dr Mara zarada", "dr Dunja zarada", "dr Nikola zarada", "dr Jovana", "Nina plata", "Medical", "Dental", "Sluzba"]
-};
 const CODEBOOK_LABELS = {
   activity: "Delatnosti",
   procedure: "Postupci",
@@ -88,21 +77,14 @@ function formatDate(dateString) {
   return window.DrRosaDateUtils.formatDate(dateString);
 }
 
-function isDebt(record) {
-  const payment = String(record.paymentStatus || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
-  return ["dugovanje", "delimično"].includes(payment) || Number(record.amountDue || 0) > 0;
-}
-
-function addCurrencyAmount(target, currency, amount) {
-  const key = currency || "RSD";
-  target[key] = (target[key] || 0) + Number(amount || 0);
+function formatPositiveCurrencyAmounts(amounts) {
+  return Object.entries(amounts).filter(([, amount]) => amount > 0)
+    .map(([currency, amount]) => window.DrRosaCurrencyUtils
+      ? window.DrRosaCurrencyUtils.formatMoney(amount, currency) : `${amount.toFixed(2)} ${currency}`);
 }
 
 function formatCurrencyAmounts(amounts) {
-  const entries = Object.entries(amounts).filter(([, amount]) => amount > 0);
-  return entries.length
-    ? entries.map(([currency, amount]) => window.DrRosaCurrencyUtils ? window.DrRosaCurrencyUtils.formatMoney(amount, currency) : `${amount.toFixed(2)} ${currency}`).join(" / ")
-    : "0.00";
+  return formatPositiveCurrencyAmounts(amounts).join(" / ") || "0.00";
 }
 
 function startsAtValue(appointment) {
@@ -122,8 +104,7 @@ function activeUpcomingAppointments(appointments = []) {
   });
 }
 
-function renderDirectorKpis({ records = [], patients = [], doctors = [], appointments = [], financialReport = null } = {}) {
-  const debtorPatients = new Set(records.filter(isDebt).map(record => record.patientId || record.patient).filter(Boolean));
+function renderDirectorKpis({ records = [], patients = [], doctors = [], appointments = [] } = {}) {
   const upcoming = activeUpcomingAppointments(appointments);
   const weekEnd = Date.now() + 7 * 24 * 60 * 60 * 1000;
   const weekAppointments = upcoming.filter(appointment => new Date(startsAtValue(appointment)).getTime() <= weekEnd).length;
@@ -133,12 +114,9 @@ function renderDirectorKpis({ records = [], patients = [], doctors = [], appoint
     : Array.from(new Set(records.map(record => record.patientId).filter(Boolean).map(String)));
   const noFollowup = patientIds.filter(id => !patientIdsWithUpcoming.has(id)).length;
   const values = {
-    "director-kpi-revenue": financialReport ? formatCurrencyAmounts(financialReport.revenueByCurrency) : "Nedostupno",
-    "director-kpi-debt": financialReport ? formatCurrencyAmounts(financialReport.debtByCurrency) : "Nedostupno",
     "director-kpi-patients": String(patients.length || new Set(records.map(record => record.patient).filter(Boolean)).size),
     "director-kpi-doctors": String(doctors.length || new Set(records.map(record => record.doctor).filter(Boolean)).size),
     "director-kpi-no-followup": String(noFollowup),
-    "director-kpi-debtors": String(debtorPatients.size),
     "director-kpi-week-appointments": String(weekAppointments)
   };
   Object.entries(values).forEach(([id, value]) => {
@@ -147,12 +125,30 @@ function renderDirectorKpis({ records = [], patients = [], doctors = [], appoint
   });
 }
 
-function renderFinancialKpis(report) {
-  document.getElementById('director-kpi-revenue').textContent = formatCurrencyAmounts(report.revenueByCurrency);
-  document.getElementById('director-kpi-debt').textContent = formatCurrencyAmounts(report.debtByCurrency);
+let summaryRequest = 0;
+let summaryDay;
+
+async function loadFinancialKpis() {
+  const request = ++summaryRequest;
+  const summary = await getReport("summary");
+  if (request !== summaryRequest) return;
+  const valid = summary?.monthlyRevenueByCurrency && summary.totalDebtByCurrency &&
+    Number.isInteger(summary.debtorCount) && /^\d{4}-\d{2}-\d{2}$/.test(summary.asOf);
+  summaryDay = valid ? summary.asOf : null;
+  document.getElementById("director-kpi-revenue").textContent = valid
+    ? formatCurrencyAmounts(summary.monthlyRevenueByCurrency) : "Nedostupno";
+  document.getElementById("director-kpi-period").textContent = valid
+    ? `${MONTHS[Number(summary.asOf.slice(5, 7)) - 1]} ${summary.asOf.slice(0, 4)}.` : "";
+  document.getElementById("director-kpi-debt").textContent = valid
+    ? formatCurrencyAmounts(summary.totalDebtByCurrency) : "Nedostupno";
+  document.getElementById("director-kpi-debtors").textContent = valid ? summary.debtorCount : "Nedostupno";
 }
 
 function showReports() {
+  if (document.getElementById('daily-cash-report').classList.contains('active')) {
+    if (!canLeaveCash()) return;
+    clearCashReport();
+  }
   document.getElementById("reports-grid").style.display = "grid";
   document.querySelectorAll(".report-content").forEach(el => el.classList.remove("active"));
 }
@@ -173,7 +169,11 @@ async function showReport(reportId) {
   if (reportId === "patients-report") await loadPatientsReport();
   if (reportId === "doctors-report") await loadDoctorsReport();
   if (reportId === "procedures-report") await loadProceduresReport();
-  if (reportId === "excel-report") loadExcelReport();
+  if (reportId === "excel-report") {
+    selectedReportMonth = null;
+    selectedReportYear = null;
+    await loadExcelReport({ refresh: true });
+  }
   if (reportId === "daily-cash-report") await loadDailyCashReport();
   if (reportId === "public-booking-report") await loadPublicBookingSettings();
   if (reportId === "admin-codebooks-report") await loadCodebooksAdmin();
@@ -259,18 +259,18 @@ function initializeExportActions() {
       <button class="secondary-btn export-report-excel" type="button">Excel</button>
       <button class="secondary-btn export-report-pdf" type="button">PDF</button>
     `;
-    header.appendChild(actions);
+    const target = report.id === "financial-report" ? document.getElementById("financial-results") : header;
+    target.appendChild(actions);
   });
 
-  document.querySelectorAll(".export-report-excel").forEach(button => {
+  document.querySelectorAll(".export-report-excel, .export-report-pdf").forEach(button => {
     button.addEventListener("click", () => {
-      window.DrRosaExport.exportExcel(currentReportExport.title, currentReportExport.headers, currentReportExport.rows);
-    });
-  });
-
-  document.querySelectorAll(".export-report-pdf").forEach(button => {
-    button.addEventListener("click", () => {
-      window.DrRosaExport.exportPdf(currentReportExport.title, currentReportExport.headers, currentReportExport.rows);
+      const data = reportExports[button.closest(".report-content").id];
+      if (!data?.headers.length) return;
+      const details = data.filters ? [`Datum izveštaja ${formatDate(todayIsoDate())}.`, ...data.filters] : [];
+      const exportReport = button.classList.contains("export-report-excel")
+        ? window.DrRosaExport.exportExcel : window.DrRosaExport.exportPdf;
+      exportReport(data.title, data.headers, data.rows, details);
     });
   });
 }
@@ -285,73 +285,321 @@ async function getReport(type) {
   }
 }
 
-async function loadFinancialReport() {
+let setFinancialPatients;
+let financialRequest = 0;
+const financialHeaders = ["Pacijent", "Broj pregleda", "Ukupan iznos", "Plaćeno", "Dugovanje", "Procenat"];
+
+function foldFinancialName(value) {
+  return value.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/đ/g, "dj");
+}
+
+function initializeFinancialFilters() {
+  const search = document.getElementById("financial-search");
+  const debt = document.getElementById("financial-debt");
+  const clear = document.getElementById("financial-clear");
+  const toggle = document.getElementById("financial-toggle");
+  const list = document.getElementById("financial-options");
+  const measure = document.getElementById("financial-picker-measure");
+  const caption = document.getElementById("financial-selected-caption");
+  const picker = search.closest(".financial-picker");
+  const section = search.closest(".financial-patient-section");
+  const collator = new Intl.Collator("sr-Latn", { sensitivity: "base" });
+  let patients = [];
+  let matches = [];
+  let selectedId = null;
+  let active = null;
+  let naturalScrollLimit = null;
+
+  function fitOpenList() {
+    if (list.hidden) return;
+    const height = window.visualViewport?.height ?? window.innerHeight;
+    window.DrRosaUi.fitDropdownToViewport(picker, list, Math.min(360, 0.42 * height));
+  }
+
+  function updateSelectedCaption() {
+    if (selectedId === null || search.disabled) {
+      caption.hidden = true;
+      return;
+    }
+    const available = search.clientWidth - parseFloat(getComputedStyle(search).paddingLeft);
+    caption.hidden = available <= 0 || measure.getBoundingClientRect().width <= available;
+  }
+
+  function highlight(option) {
+    active?.classList.remove("highlighted");
+    active = option;
+    if (!option) {
+      search.removeAttribute("aria-activedescendant");
+      return;
+    }
+    option.classList.add("highlighted");
+    search.setAttribute("aria-activedescendant", option.id);
+    window.DrRosaUi.revealDropdownOption(list, option);
+  }
+
+  function close() {
+    highlight(null);
+    list.hidden = true;
+    search.setAttribute("aria-expanded", "false");
+    toggle.setAttribute("aria-expanded", "false");
+  }
+
+  function showOptions() {
+    highlight(null);
+    const all = !search.value.trim() || selectedId !== null;
+    const options = matches.map(row => {
+      const amounts = formatPositiveCurrencyAmounts(row.debt)
+        .map(value => `<span class="financial-amount">${escapeHtml(value)}</span>`).join(" ");
+      const balance = row.hasDebt ? `<span>Dug</span> ${amounts}` : "Plaćeno";
+      return `<div role="option" class="patient-autocomplete-option" id="financial-option-${row.patientId}"
+          data-patient-id="${row.patientId}" aria-selected="${row.patientId === selectedId}">
+        <span class="financial-patient-details">${escapeHtml(row.patient)}<small>Karton #${row.patientId}</small></span>
+        <span class="financial-balance ${row.hasDebt ? "due" : ""}">${balance}</span>
+      </div>`;
+    });
+    if (all) options.unshift(`<div role="option" class="patient-autocomplete-option" id="financial-option-all"
+      aria-selected="${selectedId === null}">Svi pacijenti</div>`);
+    if (!matches.length) options.push('<div class="patient-autocomplete-empty">Nema pacijenata za prikaz.</div>');
+    list.innerHTML = options.join("");
+    list.scrollTop = 0;
+    list.hidden = false;
+    fitOpenList();
+    search.setAttribute("aria-expanded", "true");
+    toggle.setAttribute("aria-expanded", "true");
+  }
+
+  function open() {
+    if (!search.disabled && list.hidden) showOptions();
+  }
+
+  function applyFilters() {
+    if (search.disabled) return;
+    const scrollTop = window.scrollY;
+    const query = search.value.trim();
+    const terms = selectedId === null && query ? foldFinancialName(query).split(/\s+/) : [];
+    matches = patients.filter(row => {
+      if (debt.value && (debt.value === "yes") !== row.hasDebt) return false;
+      return terms.every(term => /^#?\d+$/.test(term)
+        ? String(row.patientId) === term.replace(/^#/, "") : row.searchName.includes(term));
+    });
+    // A chosen chart is an exact filter even when the debt filter excludes it.
+    const rows = selectedId === null ? matches : matches.filter(row => row.patientId === selectedId);
+    clear.hidden = !search.value;
+    measure.textContent = caption.textContent = selectedId === null ? "" : query;
+    updateSelectedCaption();
+    renderFinancialTable(rows, patients.length, query, debt.selectedOptions[0].textContent);
+    section.style.minBlockSize = "";
+    const viewport = document.scrollingElement;
+    const scrollLimit = viewport.scrollHeight - viewport.clientHeight;
+    naturalScrollLimit = null;
+    if (scrollTop > scrollLimit) {
+      // Reserve only the space lost when the filtered results shortened the page.
+      naturalScrollLimit = scrollLimit;
+      section.style.minBlockSize = `${section.getBoundingClientRect().height + Math.ceil(scrollTop - scrollLimit)}px`;
+      window.scrollTo({ top: scrollTop, behavior: "instant" });
+    }
+  }
+
+  function selectPatient(row) {
+    selectedId = row?.patientId ?? null;
+    search.value = row ? `${row.patient} (#${row.patientId})` : "";
+    search.focus({ preventScroll: true });
+    close();
+    applyFilters();
+  }
+
+  function choose(option) {
+    if (option.id === "financial-option-all") return selectPatient(null);
+    const row = matches.find(item => item.patientId === Number(option.dataset.patientId));
+    if (row) selectPatient(row);
+  }
+
+  search.addEventListener("focus", open);
+  search.addEventListener("click", () => {
+    if (selectedId !== null) search.select();
+    open();
+  });
+  search.addEventListener("input", () => {
+    selectedId = null;
+    applyFilters();
+    showOptions();
+  });
+  search.addEventListener("keydown", event => {
+    if (event.isComposing) return;
+    if (event.key === "Escape" || event.key === "Tab") return close();
+    if (event.key === "Enter" && !list.hidden) {
+      event.preventDefault();
+      if (active) choose(active);
+      else if (matches.length === 1) selectPatient(matches[0]);
+      else close();
+      return;
+    }
+    if (!["ArrowDown", "ArrowUp"].includes(event.key)) return;
+    event.preventDefault();
+    open();
+    const down = event.key === "ArrowDown";
+    const next = active ? (down ? active.nextElementSibling : active.previousElementSibling)
+      : (down ? list.firstElementChild : list.lastElementChild);
+    if (next?.matches('[role="option"]')) highlight(next);
+  });
+  // Keep keyboard focus on the combobox while clicking its menu or arrow.
+  picker.addEventListener("mousedown", event => {
+    if (event.target !== search) event.preventDefault();
+  });
+  search.addEventListener("blur", close);
+  window.addEventListener("scroll", () => {
+    if (naturalScrollLimit !== null && window.scrollY <= naturalScrollLimit) {
+      section.style.minBlockSize = "";
+      naturalScrollLimit = null;
+    }
+    fitOpenList();
+  }, { passive: true });
+  window.addEventListener("resize", fitOpenList);
+  window.visualViewport?.addEventListener("resize", fitOpenList);
+  new ResizeObserver(updateSelectedCaption).observe(search);
+  toggle.addEventListener("click", () => {
+    if (!list.hidden) return close();
+    search.focus({ preventScroll: true });
+    open();
+  });
+  list.addEventListener("click", event => {
+    const option = event.target.closest('[role="option"]');
+    if (option) choose(option);
+  });
+  clear.addEventListener("click", () => selectPatient(null));
+  debt.addEventListener("change", () => {
+    close();
+    applyFilters();
+  });
+  document.getElementById("financial-reset").addEventListener("click", () => {
+    debt.value = "";
+    debt.dispatchEvent(new Event("drrosa-select-value"));
+    selectPatient(null);
+  });
+
+  return rows => {
+    close();
+    section.style.minBlockSize = "";
+    naturalScrollLimit = null;
+    list.replaceChildren();
+    matches = [];
+    patients = (rows || []).filter(row => row.visits > 0 && Number.isInteger(row.patientId))
+      .map(row => ({ ...row, searchName: foldFinancialName(row.patient),
+        hasDebt: Object.values(row.debt).some(amount => amount > 0) }))
+      .sort((a, b) => collator.compare(a.patient, b.patient) || a.patientId - b.patientId);
+    search.disabled = toggle.disabled = clear.disabled = !rows;
+    if (rows) applyFilters();
+    else caption.hidden = true;
+  };
+}
+
+function setFinancialExport(data) {
+  reportExports["financial-report"] = data;
+  document.querySelectorAll("#financial-results .export-actions button").forEach(button => {
+    button.disabled = !data;
+  });
+}
+
+function financialTotals(rows) {
+  const total = { visits: 0, amount: {}, paid: {}, debt: {}, priceRsd: 0, paidRsd: 0 };
+  for (const row of rows) {
+    total.visits += row.visits;
+    for (const key of ["amount", "paid", "debt"]) {
+      for (const [currency, value] of Object.entries(row[key])) {
+        const sum = (total[key][currency] || 0) + value;
+        total[key][currency] = Math.round(sum * 100) / 100;
+      }
+    }
+    total.priceRsd += row.priceRsd;
+    total.paidRsd += row.paidRsd;
+  }
+  total.percentage = (total.priceRsd > 0 ? total.paidRsd / total.priceRsd * 100 : 0).toFixed(1);
+  return total;
+}
+
+function financialCells(row) {
+  return [row.visits, formatCurrencyAmounts(row.amount), formatCurrencyAmounts(row.paid),
+    formatCurrencyAmounts(row.debt), row.percentage + "%"];
+}
+
+function financialValuesHtml(values) {
+  return values.map((value, i) =>
+    `<td data-label="${financialHeaders[i + 1]}">${escapeHtml(value)}</td>`).join("");
+}
+
+function renderFinancialTable(rows, patientCount, search, debtLabel) {
   const table = document.getElementById("payment-table");
-  const exportButtons = document.querySelectorAll("#financial-report .export-report-excel, #financial-report .export-report-pdf");
-  exportButtons.forEach(button => { button.disabled = true; });
-  currentReportExport = { title: "Finansijski izve\u0161taj", headers: [], rows: [] };
-  table.innerHTML = '<tr><td colspan="6" class="empty-row">U\u010ditavanje...</td></tr>';
+  const footer = document.getElementById("financial-totals");
+  document.getElementById("financial-count").textContent =
+    `Prikazano ${rows.length} od ${patientCount} pacijenata`;
+  if (!rows.length) {
+    table.innerHTML = '<tr><td colspan="6" class="empty-row">Nema rezultata za prikaz.</td></tr>';
+    footer.replaceChildren();
+    setFinancialExport(null);
+    return;
+  }
+
+  const exportRows = [];
+  table.innerHTML = rows.map(row => {
+    const cells = financialCells(row);
+    exportRows.push([`${row.patient} (#${row.patientId})`, ...cells]);
+    return `<tr data-patient-id="${escapeAttribute(row.patientId)}"><td>${escapeHtml(row.patient)}<small> Karton #${escapeHtml(row.patientId)}</small></td>${financialValuesHtml(cells)}</tr>`;
+  }).join("");
+  const totals = financialCells(financialTotals(rows));
+  footer.innerHTML = `<tr><td>UKUPNO</td>${financialValuesHtml(totals)}</tr>`;
+  setFinancialExport({
+    title: "Finansijski izveštaj",
+    filters: ["Svi periodi", `Pacijent — ${search || "Svi"}`,
+      `Dugovanje — ${debtLabel}`, `Broj pacijenata — ${rows.length}`],
+    headers: financialHeaders,
+    rows: [...exportRows, ["UKUPNO", ...totals]]
+  });
+}
+
+async function loadFinancialReport() {
+  const request = ++financialRequest;
+  const table = document.getElementById("payment-table");
+  setFinancialPatients(null);
+  setFinancialExport(null);
+  document.getElementById("financial-count").textContent = "";
+  document.getElementById("financial-totals").replaceChildren();
+  const cards = ["total-revenue", "total-debt", "paid-percentage"];
+  cards.forEach(id => { document.getElementById(id).textContent = "—"; });
+  table.innerHTML = '<tr><td colspan="6" class="empty-row">Učitavanje...</td></tr>';
+  loadFinancialKpis();
   const report = await getReport("financial");
-  if (!report || !Array.isArray(report.patients)) {
-    ['director-kpi-revenue', 'director-kpi-debt'].forEach(id => { document.getElementById(id).textContent = 'Nedostupno'; });
-    ["total-revenue", "total-debt", "paid-percentage"].forEach(id => { document.getElementById(id).textContent = "Nedostupno"; });
-    table.innerHTML = '<tr><td colspan="6" class="empty-row" role="alert">Finansijski izve\u0161taj nije u\u010ditan. Proverite vezu i kurseve valuta. <button type="button" class="secondary-btn" data-retry-financial-report>Poku\u0161aj ponovo</button></td></tr>';
+  if (request !== financialRequest) return;
+  if (!Array.isArray(report?.patients) || report.patients.some(row =>
+    !Number.isFinite(row.priceRsd) || !Number.isFinite(row.paidRsd))) {
+    cards.forEach(id => { document.getElementById(id).textContent = "Nedostupno"; });
+    table.innerHTML = '<tr><td colspan="6" class="empty-row" role="alert">Finansijski izveštaj nije učitan. Proverite vezu i kurseve valuta. <button type="button" class="secondary-btn" data-retry-financial-report>Pokušaj ponovo</button></td></tr>';
     table.querySelector('[data-retry-financial-report]').onclick = loadFinancialReport;
     return;
   }
   document.getElementById("total-revenue").textContent = formatCurrencyAmounts(report.revenueByCurrency);
   document.getElementById("total-debt").textContent = formatCurrencyAmounts(report.debtByCurrency);
   document.getElementById("paid-percentage").textContent = report.paymentPercentage + "%";
-  renderFinancialKpis(report);
-  const rows = report.patients;
-  table.innerHTML = rows.length ? rows.map(row =>
-    `<tr data-patient-id="${escapeAttribute(row.patientId)}"><td>${escapeHtml(row.patient)}<small> Karton #${escapeHtml(row.patientId)}</small></td><td>${row.visits}</td><td>${escapeHtml(formatCurrencyAmounts(row.amount))}</td><td>${escapeHtml(formatCurrencyAmounts(row.paid))}</td><td>${escapeHtml(formatCurrencyAmounts(row.debt))}</td><td>${row.percentage}%</td></tr>`
-  ).join("") : '<tr><td colspan="6" class="empty-row">Nema podataka za prikaz.</td></tr>';
-  currentReportExport = {
-    title: "Finansijski izve\u0161taj",
-    headers: ["Pacijent", "Broj pregleda", "Ukupan iznos", "Pla\u0107eno", "Dugovanje", "Procenat"],
-    rows: rows.length ? rows.map(row => [row.patient + " (#" + row.patientId + ")", row.visits, formatCurrencyAmounts(row.amount), formatCurrencyAmounts(row.paid), formatCurrencyAmounts(row.debt), row.percentage + "%"])
-      : [["Nema podataka", "-", "-", "-", "-", "-"]]
-  };
-  exportButtons.forEach(button => { button.disabled = false; });
+  setFinancialPatients(report.patients);
 }
 
 async function loadPatientsReport() {
-  const apiReport = await getReport("patients");
-  const patientMap = {};
-  cachedRecords.forEach(record => {
-    if (!patientMap[record.patient]) patientMap[record.patient] = { visits: 0, lastVisit: record.lastVisit, debt: {}, debtTotal: 0 };
-    patientMap[record.patient].visits += 1;
-    if (isDebt(record)) {
-      patientMap[record.patient].debtTotal += Number(record.amountDue || 0);
-      addCurrencyAmount(patientMap[record.patient].debt, record.currency || "RSD", record.amountDue || 0);
-    }
-    if (new Date(record.lastVisit) > new Date(patientMap[record.patient].lastVisit)) patientMap[record.patient].lastVisit = record.lastVisit;
-  });
-
-  const patients = Object.entries(patientMap);
-  const regularPatients = patients.filter(([_, data]) => data.visits > 1).length;
-  const newPatients = patients.filter(([_, data]) => data.visits <= 1).length;
-
-  document.getElementById("total-patients").textContent = apiReport?.total ?? patients.length;
-  document.getElementById("regular-patients").textContent = apiReport?.regular ?? regularPatients;
-  document.getElementById("new-patients").textContent = apiReport?.new ?? newPatients;
-
-  document.getElementById("patients-table").innerHTML = patients.length ? patients.map(([patient, data]) => `
-    <tr><td>${escapeHtml(patient)}</td><td>${data.visits}</td><td>${formatDate(data.lastVisit)}</td><td>${data.debtTotal > 0 ? "Dugovanje" : "Plaćeno"}</td><td>${formatCurrencyAmounts(data.debt)}</td></tr>
-  `).join("") : `<tr><td colspan="5" class="empty-row">Nema podataka za prikaz.</td></tr>`;
-
-  currentReportExport = {
-    title: "Izveštaj o pacijentima",
-    headers: ["Pacijent", "Broj posetaa", "Poslednja poseta", "Status", "Dugovanje"],
-    rows: patients.length ? patients.map(([patient, data]) => [
-      patient,
-      data.visits,
-      formatDate(data.lastVisit),
-      data.debtTotal > 0 ? "Dugovanje" : "Plaćeno",
-      formatCurrencyAmounts(data.debt)
-    ]) : [["Nema podataka", "-", "-", "-", "-"]]
-  };
+  delete reportExports["patients-report"];
+  const report = await getReport("patients");
+  const table = document.getElementById("patients-table");
+  for (const [id, key] of [["total-patients","total"], ["regular-patients","regular"], ["new-patients","new"]]) {
+    document.getElementById(id).textContent = report?.[key] ?? "Nedostupno";
+  }
+  if (!report?.patients) {
+    table.innerHTML = '<tr><td colspan="5">Izveštaj nije učitan.</td></tr>';
+    return;
+  }
+  const rows = report.patients.map(p => [
+    `${p.patient} (#${p.id})`, p.visits, formatDate(p.last_visit),
+    !p.visits ? "Bez poseta" : Object.keys(p.debt).length ? "Dugovanje" : "Plaćeno", formatCurrencyAmounts(p.debt)
+  ]);
+  table.innerHTML = rows.length ? rows.map(row => "<tr>" + row.map(value => cell(value)).join("") + "</tr>").join("") :
+    '<tr><td colspan="5">Nema podataka za prikaz.</td></tr>';
+  reportExports["patients-report"] = { title: "Izveštaj o pacijentima", headers: ["Pacijent i karton", "Broj poseta", "Poslednja poseta", "Status", "Dugovanje"], rows };
 }
 
 async function loadDoctorsReport() {
@@ -383,7 +631,7 @@ async function loadDoctorsReport() {
     <tr><td>${escapeHtml(row.doctor)}</td><td>${row.visits}</td><td>${row.patients}</td><td>${Number(row.percentage || 0).toFixed(1)}%</td></tr>
   `).join("") : `<tr><td colspan="4" class="empty-row">Nema podataka za prikaz.</td></tr>`;
 
-  currentReportExport = {
+  reportExports["doctors-report"] = {
     title: "Izveštaj o doktorima",
     headers: ["Doktor", "Broj pregleda", "Broj pacijenata", "Procenat ukupnog rada"],
     rows: rows.length ? rows.map(row => [
@@ -752,7 +1000,7 @@ async function loadProceduresReport() {
   const exportButtons = document.querySelectorAll("#procedures-report .export-report-excel, #procedures-report .export-report-pdf");
   exportButtons.forEach(button => { button.disabled = !apiReport; });
   if (!apiReport) {
-    currentReportExport = { title: "Postupci", headers: [], rows: [] };
+    reportExports["procedures-report"] = { title: "Postupci", headers: [], rows: [] };
     document.getElementById("procedures-table").innerHTML = '<tr><td colspan="5" class="empty-row" role="alert">Izve\u0161taj nije u\u010ditan. Proverite vezu i kurseve valuta.</td></tr>';
     return;
   }
@@ -762,7 +1010,7 @@ async function loadProceduresReport() {
     <tr><td>${escapeHtml(row.procedure)}</td><td>${escapeHtml(row.activity || procedureCatalog.findActivityForProcedure(row.procedure) || "-")}</td><td>${row.count}</td><td>${Number(row.percentage || 0).toFixed(1)}%</td><td>${Number(row.avgCost || 0).toFixed(2)} RSD</td></tr>
   `).join("") : `<tr><td colspan="5" class="empty-row">Nema podataka za prikaz.</td></tr>`;
 
-  currentReportExport = {
+  reportExports["procedures-report"] = {
     title: "Izveštaj o postupcima",
     headers: ["Postupak", "Delatnost", "Broj izvrsenih", "Procenat", "Prosečna cena posete"],
     rows: rows.length ? rows.map(row => [
@@ -775,314 +1023,266 @@ async function loadProceduresReport() {
   };
 }
 
-function fold(value) {
-  return String(value || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
-}
-
-function recordDateParts(record) {
-  const date = new Date(record.lastVisit);
-  if (Number.isNaN(date.getTime())) return null;
-  return { year: date.getFullYear(), month: date.getMonth(), day: date.getDate() };
-}
-
-function treatmentListForValue(treatments) {
-  if (!treatments) return [];
-  return Array.isArray(treatments) ? treatments : [treatments];
-}
-
-function normalizeDiscountType(type) {
-  return type === "percent" ? "percent" : "amount";
-}
-
-function normalizeDiscountValue(value, type) {
-  const amount = Math.max(0, Number(value || 0));
-  return normalizeDiscountType(type) === "percent" ? Math.min(100, amount) : amount;
-}
-
-function treatmentDiscountAmount(treatment) {
-  const price = Number(treatment?.price || 0);
-  const type = normalizeDiscountType(treatment?.discountType || treatment?.discount_type);
-  const value = normalizeDiscountValue(treatment?.discountValue ?? treatment?.discount_value ?? treatment?.discount ?? 0, type);
-  const discount = type === "percent" ? price * value / 100 : value;
-  return Math.min(price, Math.max(0, discount));
-}
-
-function recordTreatmentEntries(record) {
-  const entries = [];
-  if (record.treatments) {
-    Object.entries(record.treatments).forEach(([tooth, treatments]) => {
-      treatmentListForValue(treatments).forEach(treatment => {
-        entries.push({
-          tooth,
-          type: treatment.type || record.procedure,
-          activity: treatment.activity || procedureCatalog.findActivityForProcedure(treatment.type || record.procedure),
-          amount: Math.max(0, Number(treatment.price || 0) - treatmentDiscountAmount(treatment))
-        });
-      });
-    });
-  }
-
-  if (entries.length === 0) {
-    entries.push({
-      tooth: "",
-      type: record.procedure,
-      activity: procedureCatalog.findActivityForProcedure(record.procedure),
-      amount: recordPaymentTotal(record)
-    });
-  }
-
-  return entries;
-}
-
-function recordPaymentTotal(record) {
-  return Math.max(0, Number(record.amountPaid || 0) + Number(record.amountDue || 0));
-}
-
-function recordTotal(record) {
-  const treatmentsTotal = recordTreatmentEntries(record).reduce((sum, item) => sum + Number(item.amount || 0), 0);
-  return Math.max(0, treatmentsTotal);
-}
-
-function matchesCategory(text, category) {
-  const source = fold(text);
-  const target = fold(category);
-  if (source.includes(target) || target.includes(source)) return true;
-  if (target.includes("vad") && source.includes("vad")) return true;
-  if (target.includes("implant") && source.includes("implant")) return true;
-  if (target.includes("krun") && source.includes("krun")) return true;
-  if (target.includes("prote") && source.includes("prote")) return true;
-  if (target.includes("fiks") && source.includes("fiks")) return true;
-  if (target.includes("mobil") && source.includes("mobil")) return true;
-  if (target.includes("parodont") && source.includes("parodont")) return true;
-  if (target.includes("ortod") && source.includes("ortod")) return true;
-  return false;
-}
-
-function categoryForEntry(sheet, entry) {
-  const categories = EXCEL_CATEGORIES[sheet] || [];
-  if (EXCEL_ACTIVITY_SHEETS.includes(sheet)) {
-    const activity = entry.activity || procedureCatalog.findActivityForProcedure(entry.type);
-    if (activity && activity !== sheet) return null;
-  }
-  return categories.find(category => matchesCategory(entry.type, category)) || (categories.includes("Ostalo") ? "Ostalo" : null);
-}
-
-function recordsForMonth(monthIndex, year) {
-  return cachedRecords.filter(record => {
-    const parts = recordDateParts(record);
-    return parts?.month === monthIndex && parts?.year === year;
-  });
-}
-
-function daysInMonth(monthIndex, year) {
-  return new Date(year, monthIndex + 1, 0).getDate();
-}
-
 function formatNumber(value) {
   return Number(value || 0).toLocaleString("sr-RS", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
-function rateToRsd(currency) {
-  const code = String(currency || "RSD").toUpperCase();
-  if (code === "RSD") return 1;
-  if (window.DrRosaCurrencyUtils) {
-    const rate = window.DrRosaCurrencyUtils.rateToRsd(code);
-    if (rate > 0) return rate;
+function cell(value) {
+  return `<td>${escapeHtml(value ?? "")}</td>`;
+}
+function headerCell(value) {
+  return `<th>${escapeHtml(value)}</th>`;
+}
+
+let monthlyReport = null;
+let monthlyRequest = 0;
+let loadingReportYear = null;
+let selectedReportMonth = null;
+let selectedReportYear = null;
+let firstReportYear = null;
+let reportClinicMonth = null;
+
+function getExcelReportPeriod(clinicMonth) {
+  const annual = activeExcelSheet === "Ukupno";
+  const followsCalendar = selectedReportYear === null || (!annual && selectedReportMonth === null);
+  const year = selectedReportYear ?? clinicMonth.slice(0, 4);
+  const monthIndex = selectedReportMonth ?? (Number(clinicMonth.slice(5, 7)) - 1);
+  const label = annual ? `Cela godina · ${year}` : `${MONTHS[monthIndex]} ${year}.`;
+  return { annual, year, monthIndex, label, followsCalendar };
+}
+
+function setExcelReportExport(data = null) {
+  reportExports["excel-report"] = data;
+  document.querySelectorAll("#excel-report .export-actions button").forEach(button => {
+    button.disabled = !data?.rows.length;
+  });
+}
+
+function reportDay(date) {
+  return Number(date.slice(8, 10));
+}
+
+function pazariShiftIndex(shift) {
+  const name = shift.trim().toLowerCase().replace(/\s+/g, " ");
+  if (["prva smena", "prva", "i smena", "1. smena", "1 smena"].includes(name)) return 0;
+  if (["druga smena", "druga", "ii smena", "2. smena", "2 smena"].includes(name)) return 1;
+  return -1;
+}
+
+function buildPazariSheet(month) {
+  const currencies = ["RSD", "EUR"];
+  const days = new Map();
+  const emptyRow = () => ({
+    shifts: [0, 0, 0, 0], paid: new Map(), debt: new Map(), other: new Map(),
+    paidRsd: 0, dateSources: new Set()
+  });
+  const total = emptyRow();
+  function dayRow(date) {
+    const day = reportDay(date);
+    if (!days.has(day)) days.set(day, emptyRow());
+    return days.get(day);
   }
-  return code === "EUR" ? 117.6 : 0;
-}
+  function addAmount(amounts, currency, value) {
+    amounts.set(currency, (amounts.get(currency) || 0) + value);
+  }
 
-function cell(value, className = "") {
-  return `<td class="${className}">${escapeHtml(value ?? "")}</td>`;
-}
-
-function headerCell(value, className = "") {
-  return `<th class="${className}">${escapeHtml(value ?? "")}</th>`;
-}
-
-function buildPazariRows(monthIndex, year) {
-  const dayCount = daysInMonth(monthIndex, year);
-  const days = Array.from({ length: dayCount }, (_, index) => ({ day: index + 1, firstEur: 0, firstRsd: 0, secondEur: 0, secondRsd: 0, debtEur: 0, debtRsd: 0 }));
-  recordsForMonth(monthIndex, year).forEach(record => {
-    const parts = recordDateParts(record);
-    if (!parts || parts.day < 1 || parts.day > dayCount) return;
-    const row = days[parts.day - 1];
-    const amount = recordTotal(record) || Number(record.amountDue || 0);
-    const currency = record.currency === "EUR" ? "EUR" : "RSD";
-    const isSecondShift = fold(record.shift).includes("drug");
-    const debt = isDebt(record) ? Number(record.amountDue || 0) : 0;
-    if (debt > 0) {
-      if (currency === "RSD") row.debtRsd += debt; else row.debtEur += debt;
-      return;
+  for (const receipt of month.receipts) {
+    const { date, shift, currency, amount, rsd, legacy } = receipt;
+    const shiftName = shift || "Smena nepoznata";
+    const shiftIndex = pazariShiftIndex(shiftName);
+    const currencyIndex = currencies.indexOf(currency);
+    const daily = dayRow(date);
+    daily.dateSources.add(legacy ? "Datum posete" : "Datum uplate");
+    for (const row of [daily, total]) {
+      addAmount(row.paid, currency, amount);
+      row.paidRsd += rsd;
+      if (shiftIndex >= 0 && currencyIndex >= 0) {
+        row.shifts[shiftIndex * currencies.length + currencyIndex] += amount;
+      } else {
+        const key = JSON.stringify([shiftName, currency]);
+        if (!row.other.has(key)) row.other.set(key, { shift: shiftName, currency, amount: 0 });
+        row.other.get(key).amount += amount;
+      }
     }
-    if (isSecondShift) {
-      if (currency === "RSD") row.secondRsd += amount; else row.secondEur += amount;
-    } else {
-      if (currency === "RSD") row.firstRsd += amount; else row.firstEur += amount;
-    }
-  });
-  return days;
+  }
+  for (const balance of month.balances) {
+    const daily = dayRow(balance.date);
+    daily.dateSources.add("Datum posete");
+    addAmount(daily.debt, balance.currency, balance.amount);
+    addAmount(total.debt, balance.currency, balance.amount);
+  }
+  const debtCurrencies = [...new Set([...currencies, ...total.debt.keys()])];
+  const hasOther = total.other.size > 0;
+  const headers = [
+    "Dan", "I smena RSD", "I smena EUR", "II smena RSD", "II smena EUR",
+    ...(hasOther ? ["Ostale uplate"] : []), ...debtCurrencies.map(currency => "Dug " + currency),
+    "Naplaćeno RSD", "Naplaćeno EUR", "Protivvrednost naplate (RSD)", "Poreklo datuma"
+  ];
+  function toCells(label, row) {
+    const otherPayments = [...row.other.values()].map(item => `${item.shift} · ${formatNumber(item.amount)} ${item.currency}`).join(" / ");
+    return [
+      label, ...row.shifts.map(formatNumber), ...(hasOther ? [otherPayments] : []),
+      ...debtCurrencies.map(currency => formatNumber(row.debt.get(currency))),
+      ...currencies.map(currency => formatNumber(row.paid.get(currency))),
+      formatNumber(row.paidRsd), [...row.dateSources].sort().join(" / ")
+    ];
+  }
+  const rows = [...days].sort(([a], [b]) => a - b).map(([day, row]) => toCells(day, row));
+  total.paidRsd = month.received;
+  if (rows.length) rows.push(toCells("Ukupno", total));
+  return { headers, rows };
 }
 
-function renderPazariSheet(monthIndex, year) {
-  const rows = buildPazariRows(monthIndex, year);
-  const bodyRows = rows.map(row => {
-    const totalEur = row.firstEur + row.secondEur + row.debtEur;
-    const totalRsd = row.firstRsd + row.secondRsd + row.debtRsd;
-    const total = totalRsd + (totalEur * rateToRsd("EUR"));
-    return `<tr>${cell(row.day, "excel-day")}${cell(formatNumber(row.firstRsd))}${cell(formatNumber(row.firstEur))}${cell(formatNumber(row.secondRsd))}${cell(formatNumber(row.secondEur))}${cell(formatNumber(row.debtRsd))}${cell(formatNumber(row.debtEur))}${cell(formatNumber(totalRsd), "excel-total")}${cell(formatNumber(totalEur), "excel-total")}${cell(formatNumber(total), "excel-total")}</tr>`;
-  }).join("");
-  const totals = rows.reduce((acc, row) => {
-    ["firstEur", "firstRsd", "secondEur", "secondRsd", "debtEur", "debtRsd"].forEach(key => acc[key] += row[key]);
-    return acc;
-  }, { firstEur: 0, firstRsd: 0, secondEur: 0, secondRsd: 0, debtEur: 0, debtRsd: 0 });
-  const totalEur = totals.firstEur + totals.secondEur + totals.debtEur;
-  const totalRsd = totals.firstRsd + totals.secondRsd + totals.debtRsd;
-  const total = totalRsd + (totalEur * rateToRsd("EUR"));
-  return `
-    <caption>PAZARI - ${MONTHS[monthIndex]} ${year}</caption>
-    <thead>
-      <tr><th>Dan</th><th>I smena RSD</th><th>I smena EUR</th><th>II smena RSD</th><th>II smena EUR</th><th>Dug RSD</th><th>Dug EUR</th><th>Ukupno RSD</th><th>Ukupno EUR</th><th>Ukupno RSD</th></tr>
-    </thead>
-    <tbody>${bodyRows}<tr class="excel-sum-row">${cell("Ukupno:")}${cell(formatNumber(totals.firstRsd))}${cell(formatNumber(totals.firstEur))}${cell(formatNumber(totals.secondRsd))}${cell(formatNumber(totals.secondEur))}${cell(formatNumber(totals.debtRsd))}${cell(formatNumber(totals.debtEur))}${cell(formatNumber(totalRsd))}${cell(formatNumber(totalEur))}${cell(formatNumber(total))}</tr></tbody>
-  `;
-}
-
-function aggregateCategorySheet(sheet, monthIndex, year) {
-  const categories = EXCEL_CATEGORIES[sheet] || [];
-  const dayCount = daysInMonth(monthIndex, year);
-  const rows = Array.from({ length: dayCount }, (_, index) => ({
-    day: index + 1,
-    categories: Object.fromEntries(categories.map(category => [category, { count: 0, amount: 0 }]))
-  }));
-  recordsForMonth(monthIndex, year).forEach(record => {
-    const parts = recordDateParts(record);
-    if (!parts || parts.day < 1 || parts.day > dayCount) return;
-    recordTreatmentEntries(record).forEach(entry => {
-      const category = categoryForEntry(sheet, entry);
-      if (!category) return;
-      rows[parts.day - 1].categories[category].count += 1;
-      rows[parts.day - 1].categories[category].amount += Number(entry.amount || 0);
-    });
-  });
-  return rows;
-}
-
-function renderCategorySheet(sheet, monthIndex, year) {
-  const categories = EXCEL_CATEGORIES[sheet] || [];
-  const rows = aggregateCategorySheet(sheet, monthIndex, year);
-  const bodyItems = rows.flatMap(row => categories
-    .map(category => ({ day: row.day, category, ...row.categories[category] }))
-    .filter(item => item.count > 0 || item.amount > 0));
-  const bodyRows = bodyItems.length
-    ? bodyItems.map(item => `<tr>${cell(item.day, "excel-day")}${cell(item.category)}${cell(item.count)}${cell(formatNumber(item.amount), "excel-total")}</tr>`).join("")
-    : `<tr><td colspan="4" class="empty-row">Nema podataka za izabrani mesec i godinu.</td></tr>`;
-  const sums = Object.fromEntries(categories.map(category => [category, { count: 0, amount: 0 }]));
-  rows.forEach(row => categories.forEach(category => {
-    sums[category].count += row.categories[category].count;
-    sums[category].amount += row.categories[category].amount;
-  }));
-  const totalCount = categories.reduce((sum, category) => sum + sums[category].count, 0);
-  const grandTotal = categories.reduce((sum, category) => sum + sums[category].amount, 0);
-  return `
-    <caption>${escapeHtml(sheet)} - ${MONTHS[monthIndex]} ${year}</caption>
-    <thead>
-      <tr><th>Dan</th><th>Stavka</th><th>Količina</th><th>Cena</th></tr>
-    </thead>
-    <tbody>${bodyRows}<tr class="excel-sum-row">${cell("Ukupno:")}${cell("")}${cell(totalCount)}${cell(formatNumber(grandTotal))}</tr></tbody>
-  `;
-}
-
-function monthlyTotals(year) {
-  return MONTHS.map((month, monthIndex) => {
-    const pazarRows = buildPazariRows(monthIndex, year);
-    const pazari = pazarRows.reduce((sum, row) => sum + row.firstRsd + row.secondRsd + row.debtRsd + ((row.firstEur + row.secondEur + row.debtEur) * rateToRsd("EUR")), 0);
-    const categories = EXCEL_ACTIVITY_SHEETS.reduce((acc, sheet) => {
-      acc[sheet] = aggregateCategorySheet(sheet, monthIndex, year).reduce((sum, row) => sum + Object.values(row.categories).reduce((inner, item) => inner + item.amount, 0), 0);
-      return acc;
-    }, {});
-    const troskovi = aggregateCategorySheet("Troskovi", monthIndex, year).reduce((sum, row) => sum + Object.values(row.categories).reduce((inner, item) => inner + item.amount, 0), 0);
-    const activityTotal = EXCEL_ACTIVITY_SHEETS.reduce((sum, sheet) => sum + categories[sheet], 0);
-    return { month, pazari, ...categories, troskovi, total: pazari + activityTotal - troskovi };
-  });
-}
-
-function renderUkupnoSheet(year) {
-  const rows = monthlyTotals(year);
-  const totalKeys = ["pazari", ...EXCEL_ACTIVITY_SHEETS, "troskovi", "total"];
-  const bodyRows = rows.map(row => `<tr>${cell(row.month)}${totalKeys.map(key => cell(formatNumber(row[key]), key === "total" ? "excel-total" : "")).join("")}</tr>`).join("");
-  const totals = rows.reduce((acc, row) => {
-    totalKeys.forEach(key => acc[key] += row[key]);
-    return acc;
-  }, Object.fromEntries(totalKeys.map(key => [key, 0])));
-  return `
-    <caption>Ukupno po mesecima - ${year}</caption>
-    <thead><tr>${["Mesec", "PAZARI", ...EXCEL_ACTIVITY_SHEETS, "Troskovi", "Ukupno"].map(header => headerCell(header)).join("")}</tr></thead>
-    <tbody>${bodyRows}<tr class="excel-sum-row">${cell("Ukupno:")}${totalKeys.map(key => cell(formatNumber(totals[key]), key === "total" ? "excel-total" : "")).join("")}</tr></tbody>
-  `;
-}
-
-function updateExcelSummary(monthIndex, year) {
-  const rows = monthlyTotals(year);
-  const month = rows[monthIndex] || rows[0];
-  document.getElementById("excel-report-summary").innerHTML = `
-    <article><span>PAZARI</span><strong>${formatNumber(month.pazari)}</strong></article>
-    ${EXCEL_ACTIVITY_SHEETS.map(sheet => `<article><span>${escapeHtml(sheet)}</span><strong>${formatNumber(month[sheet])}</strong></article>`).join("")}
-    <article><span>Troskovi</span><strong>${formatNumber(month.troskovi)}</strong></article>
-    <article><span>Ukupno</span><strong>${formatNumber(month.total)}</strong></article>
-  `;
-}
-
-function availableReportYears() {
-  const currentYear = new Date().getFullYear();
-  const endYear = currentYear + 1;
-  return Array.from({ length: endYear - 2020 + 1 }, (_, index) => endYear - index);
-}
-
-function renderExcelSheet() {
-  const monthIndex = Number(document.getElementById("excel-month-select").value || 0);
-  const year = Number(document.getElementById("excel-year-select").value || new Date().getFullYear());
+function renderExcelSheet({ annual, monthIndex, label }) {
+  const report = monthlyReport.data;
+  const month = report.months[monthIndex];
+  const labels = ["Ukupno naplaćeno", "Vrednost usluga", "Preostali dug na " + formatDate(report.asOf), "Ručni izlazi"];
+  const values = m => [m.received, m.work, m.debt, m.expense];
+  const totals = annual
+    ? report.months.reduce((sums, m) => values(m).map((value, i) => sums[i] + value), [0, 0, 0, 0])
+    : values(month);
+  document.getElementById("excel-report-summary").innerHTML = totals.map((value, i) =>
+    `<article><span>${escapeHtml(labels[i])}</span><strong>${formatNumber(value)} RSD</strong></article>`).join("");
+  document.getElementById("excel-debt-note").hidden = false;
+  const pazari = activeExcelSheet === "PAZARI";
+  let headers, rows;
+  if (pazari) {
+    ({ headers, rows } = buildPazariSheet(month));
+  } else if (annual) {
+    headers = ["Mesec", ...labels.map(text => text + " (RSD)")];
+    rows = report.months.map((m, i) => [MONTHS[i], ...values(m).map(formatNumber)]);
+    rows.push(["Ukupno", ...totals.map(formatNumber)]);
+  } else if (activeExcelSheet === "Troskovi") {
+    headers = ["Dan", "Ručni izlaz", "Valuta", "Iznos", "Protivvrednost RSD"];
+    rows = month.expenses.map(r => [reportDay(r.date), r.label, r.currency, formatNumber(r.amount), formatNumber(r.rsd)]);
+  } else {
+    headers = ["Dan", "Postupak", "Broj", "Vrednost usluga RSD"];
+    rows = month.services.filter(r => r.activity === activeExcelSheet).map(r => [reportDay(r.date), r.label, r.count, formatNumber(r.amount)]);
+  }
+  const title = `${excelSheetLabel(activeExcelSheet)} · ${label}`;
   const table = document.getElementById("excel-sheet-table");
-  document.querySelectorAll("[data-excel-sheet]").forEach(button => {
-    button.classList.toggle("active", button.dataset.excelSheet === activeExcelSheet);
-  });
-  if (activeExcelSheet === "PAZARI") table.innerHTML = renderPazariSheet(monthIndex, year);
-  else if (activeExcelSheet === "Ukupno") table.innerHTML = renderUkupnoSheet(year);
-  else table.innerHTML = renderCategorySheet(activeExcelSheet, monthIndex, year);
-  updateExcelSummary(monthIndex, year);
+  const body = rows.map((row, index) => {
+    const className = pazari && index === rows.length - 1 ? ' class="excel-sum-row"' : "";
+    return `<tr${className}>${row.map(cell).join("")}</tr>`;
+  }).join("");
+  table.innerHTML = `<caption>${escapeHtml(title)}</caption><thead><tr>${headers.map(headerCell).join("")}</tr></thead>
+    <tbody>${body || `<tr><td colspan="${headers.length}">Nema podataka za prikaz.</td></tr>`}</tbody>`;
+  setExcelReportExport({ title, headers, rows });
+}
 
-  currentReportExport = {
-    title: `${activeExcelSheet} ${activeExcelSheet === "Ukupno" ? year : `${MONTHS[monthIndex]} ${year}`}`,
-    headers: Array.from(table.querySelectorAll("thead tr:last-child th")).map(th => th.textContent.trim()),
-    rows: Array.from(table.querySelectorAll("tbody tr")).map(tr => Array.from(tr.children).map(td => td.textContent.trim()))
-  };
+function excelSheetLabel(sheet) {
+  return sheet === "Troskovi" ? "Troškovi" : sheet;
+}
+
+function renderExcelReportTabs(report) {
+  const activities = new Set([...EXCEL_ACTIVITY_SHEETS, ...(report?.months.flatMap(m => m.services.map(r => r.activity)) ?? [])]);
+  const sheets = ["PAZARI", ...activities, "Troskovi", "Ukupno"];
+  if (!sheets.includes(activeExcelSheet)) activeExcelSheet = "PAZARI";
+  const tabs = document.getElementById("excel-report-tabs");
+  const buttons = [...tabs.querySelectorAll("[data-excel-sheet]")];
+  if (buttons.length !== sheets.length || buttons.some((button, i) => button.dataset.excelSheet !== sheets[i])) {
+    tabs.innerHTML = sheets.map(sheet =>
+      `<button type="button" data-excel-sheet="${escapeAttribute(sheet)}">${escapeHtml(excelSheetLabel(sheet))}</button>`).join("");
+  }
+}
+
+function renderExcelPeriodControl(period) {
+  const monthSelect = document.getElementById("excel-month-select");
+  const yearSelect = document.getElementById("excel-year-select");
+  const currentYear = Number(reportClinicMonth.slice(0, 4));
+  const lastYear = currentYear + 1;
+  const firstYear = Math.max(1900, Math.min(firstReportYear ?? currentYear, currentYear, Number(period.year)));
+  const optionSet = `${firstYear}-${lastYear}`;
+  if (yearSelect.dataset.options !== optionSet) {
+    yearSelect.innerHTML = Array.from({ length: lastYear - firstYear + 1 }, (_, i) => {
+      const year = lastYear - i;
+      return `<option value="${year}">${year}</option>`;
+    }).join("");
+    yearSelect.dataset.options = optionSet;
+  }
+  if (monthSelect.value !== String(period.monthIndex)) monthSelect.value = String(period.monthIndex);
+  if (monthSelect.disabled !== period.annual) monthSelect.disabled = period.annual;
+  if (yearSelect.value !== period.year) yearSelect.value = period.year;
+  document.getElementById("excel-current-period").textContent = period.annual ? "Tekuća godina" : "Tekući mesec";
+  document.querySelectorAll("#excel-report-tabs [data-excel-sheet]").forEach(button => {
+    const active = button.dataset.excelSheet === activeExcelSheet;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+  });
 }
 
 function initializeExcelReportControls() {
   const tabs = document.getElementById("excel-report-tabs");
+  if (tabs.dataset.ready) return;
+  tabs.dataset.ready = "true";
   const monthSelect = document.getElementById("excel-month-select");
   const yearSelect = document.getElementById("excel-year-select");
-  if (!tabs || tabs.dataset.ready) return;
-  tabs.dataset.ready = "true";
-  tabs.innerHTML = EXCEL_SHEETS.map(sheet => `<button type="button" data-excel-sheet="${escapeHtml(sheet)}">${escapeHtml(sheet)}</button>`).join("");
-  monthSelect.innerHTML = MONTHS.map((month, index) => `<option value="${index}">${month}</option>`).join("");
-  yearSelect.innerHTML = availableReportYears().map(year => `<option value="${year}">${year}</option>`).join("");
+  monthSelect.innerHTML = MONTHS.map((month, i) => `<option value="${i}">${month}</option>`).join("");
+  renderExcelReportTabs();
   tabs.addEventListener("click", event => {
     const button = event.target.closest("[data-excel-sheet]");
     if (!button) return;
     activeExcelSheet = button.dataset.excelSheet;
-    renderExcelSheet();
+    loadExcelReport();
   });
-  monthSelect.addEventListener("change", renderExcelSheet);
-  yearSelect.addEventListener("change", renderExcelSheet);
+  monthSelect.addEventListener("change", () => {
+    selectedReportMonth = Number(monthSelect.value);
+    selectedReportYear = yearSelect.value;
+    loadExcelReport();
+  });
+  yearSelect.addEventListener("change", () => {
+    selectedReportYear = yearSelect.value;
+    loadExcelReport();
+  });
+  document.getElementById("excel-current-period").addEventListener("click", () => {
+    selectedReportYear = null;
+    if (activeExcelSheet !== "Ukupno") selectedReportMonth = null;
+    loadExcelReport();
+  });
+  document.getElementById("excel-sheet-table").addEventListener("click", event => {
+    if (event.target.closest("[data-retry-excel-report]")) loadExcelReport({ refresh: true });
+  });
 }
 
-function loadExcelReport() {
+function refreshExcelReportPeriod() {
+  if (document.hidden || !document.getElementById("excel-report").classList.contains("active")) return;
+  const clinicMonth = todayIsoDate().slice(0, 7);
+  if (reportClinicMonth !== clinicMonth && getExcelReportPeriod(clinicMonth).followsCalendar) loadExcelReport();
+}
+
+async function loadExcelReport({ refresh = false } = {}) {
   initializeExcelReportControls();
-  document.querySelectorAll("[data-excel-sheet]").forEach(button => {
-    button.classList.toggle("active", button.dataset.excelSheet === activeExcelSheet);
-  });
-  renderExcelSheet();
+  const clinicMonth = todayIsoDate().slice(0, 7);
+  const clinicMonthChanged = reportClinicMonth !== clinicMonth;
+  reportClinicMonth = clinicMonth;
+  const period = getExcelReportPeriod(reportClinicMonth);
+  renderExcelPeriodControl(period);
+  if (!refresh && loadingReportYear === period.year) return;
+  if (!refresh && !(clinicMonthChanged && period.followsCalendar) && monthlyReport?.year === period.year) {
+    renderExcelSheet(period);
+    return;
+  }
+  const request = ++monthlyRequest;
+  loadingReportYear = period.year;
+  monthlyReport = null;
+  setExcelReportExport();
+  document.getElementById("excel-report-summary").replaceChildren();
+  document.getElementById("excel-debt-note").hidden = true;
+  const table = document.getElementById("excel-sheet-table");
+  table.innerHTML = '<tbody><tr><td role="status">Učitavanje…</td></tr></tbody>';
+  const data = await getReport("monthly?year=" + encodeURIComponent(period.year));
+  if (request !== monthlyRequest) return;
+  loadingReportYear = null;
+  if (!Array.isArray(data?.months) || data.months.length !== 12) {
+    table.innerHTML = '<tbody><tr><td><span role="status">Izveštaj nije učitan. Proverite vezu i kurseve valuta.</span> <button type="button" class="secondary-btn" data-retry-excel-report>Pokušaj ponovo</button></td></tr></tbody>';
+    return;
+  }
+  monthlyReport = { year: period.year, data };
+  firstReportYear = Number.isInteger(data.firstYear) ? data.firstYear : null;
+  renderExcelReportTabs(data);
+  const latestPeriod = getExcelReportPeriod(reportClinicMonth);
+  renderExcelPeriodControl(latestPeriod);
+  renderExcelSheet(latestPeriod);
 }
 
 function codebookFormElements() {
@@ -1299,7 +1499,7 @@ function formatCashReportItemMetadata(item) {
 }
 
 function todayIsoDate() {
-  return new Date().toISOString().slice(0, 10);
+  return new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Belgrade' }).format(new Date());
 }
 
 function currencyRatePair(value) {
@@ -2086,16 +2286,19 @@ function initializeBackupSecurity() {
       const directorPassword = requestDirectorPassword();
       if (!directorPassword) return;
       const payload = await window.DrRosaApi.getLegalExport(directorPassword);
-      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+      const counts = Object.entries(payload.meta?.counts || {});
+      if (!payload.meta?.complete || !counts.length || counts.some(([key,n]) =>
+        payload.meta.exported?.[key] !== n || payload[key]?.length !== n)) throw new Error("Pravni izvoz nije kompletan. Ponovite preuzimanje.");
+      const blob = new Blob([JSON.stringify(payload)], { type: "application/json" });
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = url;
-      link.download = `drrosa-legal-export-${new Date().toISOString().slice(0, 10)}.json`;
+      link.download = `drrosa-legal-export-${todayIsoDate()}.json`;
       document.body.appendChild(link);
       link.click();
       link.remove();
       URL.revokeObjectURL(url);
-      showSystemMessage("security-message", "Pravno export je napravljen.");
+      showSystemMessage("security-message", "Kompletan pravni izvoz je pripremljen za preuzimanje.");
     } catch (error) {
       showSystemMessage("security-message", error.message || "Pravno export nije napravljen.", true);
     }
@@ -2203,18 +2406,10 @@ function amountFor(amounts, currency) {
   return Number((amounts || {})[currency] || 0);
 }
 
-function remainingDailyAmount(total, subtract, currency) {
-  return Math.max(0, amountFor(total, currency) - amountFor(subtract, currency));
-}
-
 function formatDailyAmount(amount, currency) {
   return window.DrRosaCurrencyUtils
     ? window.DrRosaCurrencyUtils.formatMoney(amount, currency)
     : `${Number(amount || 0).toFixed(2)} ${currency}`;
-}
-
-function formatDailyPair(amounts) {
-  return `${formatDailyAmount(amountFor(amounts, "RSD"), "RSD")} / ${formatDailyAmount(amountFor(amounts, "EUR"), "EUR")}`;
 }
 
 async function populateDailyCashShiftOptions() {
@@ -2223,154 +2418,193 @@ async function populateDailyCashShiftOptions() {
   shift.dataset.ready = "true";
   try {
     const shifts = await window.DrRosaApi.getCodebooks("shift");
-    shift.innerHTML = `<option value="">Sve smene</option>${shifts.map(item => `<option value="${escapeHtml(item.value)}">${escapeHtml(item.label)}</option>`).join("")}`;
+    shift.innerHTML = `<option value="">Sve smene</option><option value="Smena nepoznata">Smena nepoznata</option>${shifts.map(item => `<option value="${escapeHtml(item.value)}">${escapeHtml(item.label)}</option>`).join("")}`;
   } catch (error) {
     console.error("Daily cash shift load error:", error);
   }
 }
 
+function validateCashReport(report, date, shift) {
+  const requiredTotals = ["cashIn", "nonCash", "unknownTender", "totalRevenue", "totalReceived", "manualInflow", "manualOutflow", "remaining"];
+  if (!Number.isInteger(report?.id) || !Number.isInteger(report.revision) || report.revision < 0 ||
+      report.reportDate !== date || report.shift !== shift || !Array.isArray(report.currencies) ||
+      !Array.isArray(report.manualLines) || !Array.isArray(report.debts) ||
+      !requiredTotals.every(key => report.totals?.[key] && typeof report.totals[key] === "object") ||
+      !report.manualLines.every(line => line && typeof line.itemValue === "string" && line.amounts) ||
+      !report.debts.every(debt => debt && debt.currency)) {
+    throw new Error("Potvrda dnevne kase nije potpuna.");
+  }
+}
+
+function cashContainsChanges(report, lines) {
+  return lines.every(({ itemValue, amounts }) => {
+    const saved = report.manualLines.find(line => line.itemValue === itemValue);
+    return saved && Object.entries(amounts).every(([currency, value]) =>
+      Object.hasOwn(saved.amounts, currency) && Number(saved.amounts[currency]) === value);
+  });
+}
+
 function renderDailyCashReport(report) {
-  currentDailyCashReport = report;
-  const elements = dailyCashElements();
-  if (!report || !elements.autoTable) return;
-
-  if (elements.cashIn) elements.cashIn.textContent = formatDailyPair(report.totals.cashIn);
-  if (elements.cashOut) elements.cashOut.textContent = formatDailyPair(report.totals.manualOutflow);
-  if (elements.remaining) elements.remaining.textContent = formatDailyPair(report.totals.remaining);
-
-  const manualOutflowRows = report.manualLines
-    .filter(line => line.lineType === "outflow")
-    .map(line => `
-      <tr class="daily-cash-outflow-row">
-        <td>${escapeHtml(line.itemLabel)}</td>
-        <td>${formatDailyAmount(amountFor(line.amounts, "RSD"), "RSD")}</td>
-        <td>${formatDailyAmount(amountFor(line.amounts, "EUR"), "EUR")}</td>
-        <td>Oduzima se od kase</td>
-      </tr>
-    `).join("");
-
-  elements.autoTable.innerHTML = `
-    <tr class="daily-cash-primary-row">
-      <td>Pazar</td>
-      <td>${formatDailyAmount(amountFor(report.totals.totalRevenue, "RSD"), "RSD")}</td>
-      <td>${formatDailyAmount(amountFor(report.totals.totalRevenue, "EUR"), "EUR")}</td>
-      <td>Ukupno kucano i kes iz novog unosa</td>
-    </tr>
-    <tr>
-      <td>Kucano</td>
-      <td>${formatDailyAmount(remainingDailyAmount(report.totals.totalRevenue, report.totals.cashIn, "RSD"), "RSD")}</td>
-      <td>${formatDailyAmount(remainingDailyAmount(report.totals.totalRevenue, report.totals.cashIn, "EUR"), "EUR")}</td>
-      <td>Kartice i ostale bezgotovinske uplate</td>
-    </tr>
-    <tr>
-      <td>Kes</td>
-      <td>${formatDailyAmount(amountFor(report.totals.cashIn, "RSD"), "RSD")}</td>
-      <td>${formatDailyAmount(amountFor(report.totals.cashIn, "EUR"), "EUR")}</td>
-      <td>Fizicka gotovina u kasi</td>
-    </tr>
-    ${manualOutflowRows}
-    <tr>
-      <td>Ukupno izlazi</td>
-      <td>${formatDailyAmount(amountFor(report.totals.manualOutflow, "RSD"), "RSD")}</td>
-      <td>${formatDailyAmount(amountFor(report.totals.manualOutflow, "EUR"), "EUR")}</td>
-      <td>Zbir ručnih stavki iznad</td>
-    </tr>
-    <tr class="daily-cash-total-row">
-      <td>Ostatak</td>
-      <td>${formatDailyAmount(amountFor(report.totals.remaining, "RSD"), "RSD")}</td>
-      <td>${formatDailyAmount(amountFor(report.totals.remaining, "EUR"), "EUR")}</td>
-      <td>Kes minus izlazi</td>
-    </tr>
-  `;
-
-  elements.linesTable.innerHTML = report.manualLines.length ? report.manualLines.map(line => `
-    <tr data-item-value="${escapeHtml(line.itemValue)}">
-      <td>${escapeHtml(line.itemLabel)}</td>
-      <td><input class="daily-cash-line-amount" data-currency="RSD" type="number" min="0" step="0.01" value="${amountFor(line.amounts, "RSD") || ""}" /></td>
-      <td><input class="daily-cash-line-amount" data-currency="EUR" type="number" min="0" step="0.01" value="${amountFor(line.amounts, "EUR") || ""}" /></td>
-    </tr>
-  `).join("") : `<tr><td colspan="3" class="empty-row">Nema stavki kase. Dodajte Kurir, Materijal ili Tehnicar u šifarniku Stavke kase.</td></tr>`;
-
-  elements.debtsTable.innerHTML = report.debts.length ? report.debts.map(debt => `
-    <tr>
-      <td>${escapeHtml(debt.patient)}</td>
-      <td>${escapeHtml(debt.procedure || "-")}</td>
-      <td>${debt.currency === "RSD" ? formatDailyAmount(debt.amount, "RSD") : "-"}</td>
-      <td>${debt.currency === "EUR" ? formatDailyAmount(debt.amount, "EUR") : "-"}</td>
-    </tr>
-  `).join("") : `<tr><td colspan="4" class="empty-row">Nema dugovanja za izabrani dan.</td></tr>`;
-
-  const exportRows = [
-    ["Pazar", amountFor(report.totals.totalRevenue, "RSD").toFixed(2), amountFor(report.totals.totalRevenue, "EUR").toFixed(2), "Ukupno kucano i kes iz novog unosa"],
-    ["Kucano", remainingDailyAmount(report.totals.totalRevenue, report.totals.cashIn, "RSD").toFixed(2), remainingDailyAmount(report.totals.totalRevenue, report.totals.cashIn, "EUR").toFixed(2), "Kartice i ostale bezgotovinske uplate"],
-    ["Kes", amountFor(report.totals.cashIn, "RSD").toFixed(2), amountFor(report.totals.cashIn, "EUR").toFixed(2), "Fizicka gotovina u kasi"],
-    ...report.manualLines
-      .filter(line => line.lineType === "outflow")
-      .map(line => [line.itemLabel, amountFor(line.amounts, "RSD").toFixed(2), amountFor(line.amounts, "EUR").toFixed(2), "Oduzima se od kase"]),
-    ["Ukupno izlazi", amountFor(report.totals.manualOutflow, "RSD").toFixed(2), amountFor(report.totals.manualOutflow, "EUR").toFixed(2), "Zbir ručnih stavki"],
-    ["Ostatak", amountFor(report.totals.remaining, "RSD").toFixed(2), amountFor(report.totals.remaining, "EUR").toFixed(2), "Kes minus izlazi"],
-    ["", "", "", ""],
-    ["DUŽNICI", "", "", ""],
-    ["Pacijent", "Procedura", "RSD", "EUR"],
-    ...(report.debts.length
-      ? report.debts.map(debt => [
-        debt.patient,
-        debt.procedure || "-",
-        debt.currency === "RSD" ? Number(debt.amount || 0).toFixed(2) : "-",
-        debt.currency === "EUR" ? Number(debt.amount || 0).toFixed(2) : "-"
-      ])
-      : [["Nema dugovanja za izabrani dan.", "", "", ""]])
-  ];
-
-  currentReportExport = {
-    title: `Dnevna kasa ${report.reportDate}${report.shift ? ` - ${report.shift}` : ""}`,
-    headers: ["Stavka", "RSD", "EUR", "Napomena"],
-    rows: exportRows
+  const el = dailyCashElements();
+  const currencies = report.currencies;
+  const totals = report.totals;
+  const summary = amounts => currencies.map(c => formatDailyAmount(amountFor(amounts, c), c)).join(" / ");
+  el.cashIn.textContent = summary(totals.cashIn);
+  el.cashOut.textContent = summary(totals.manualOutflow);
+  el.remaining.textContent = summary(totals.remaining);
+  el.save.disabled = report.status === "locked";
+  const headers = (body, labels) => {
+    body.closest("table").tHead.rows[0].innerHTML = labels.map(label => headerCell(label)).join("");
   };
+  headers(el.linesTable, ["Stavka", ...currencies]);
+  headers(el.autoTable, ["Stavka", ...currencies]);
+  headers(el.debtsTable, ["Pacijent", "Postupak", ...currencies]);
+  const currencyCells = amounts => currencies.map(c => amountFor(amounts, c).toFixed(2));
+  const summaryRows = [
+    ["Ukupno naplaćeno", ...currencyCells(totals.totalReceived)],
+    ["Pazar prema šifarniku", ...currencyCells(totals.totalRevenue)],
+    ["Bezgotovinske uplate", ...currencyCells(totals.nonCash)],
+    ["Gotovina", ...currencyCells(totals.cashIn)],
+    ["Nepoznat način", ...currencyCells(totals.unknownTender)],
+    ...report.manualLines.filter(line => line.lineType !== "info").map(line => [line.itemLabel, ...currencyCells(line.amounts)]),
+    ["Ručni ulazi", ...currencyCells(totals.manualInflow)],
+    ["Ukupno izlazi", ...currencyCells(totals.manualOutflow)],
+    ["Ostatak", ...currencyCells(totals.remaining)]
+  ];
+  const tableRows = rows => rows.map(row => "<tr>" + row.map(value => cell(value)).join("") + "</tr>").join("");
+  el.autoTable.innerHTML = tableRows(summaryRows);
+  el.linesTable.innerHTML = report.manualLines.map(line => `<tr data-item-value="${escapeAttribute(line.itemValue)}">${cell(line.itemLabel)}${currencies.map(c =>
+    `<td><input class="daily-cash-line-amount" data-currency="${escapeAttribute(c)}" type="number" min="0" step="0.01" value="${amountFor(line.amounts,c) || ""}" ${el.save.disabled || !(c in line.amounts) ? "disabled" : ""}></td>`).join("")}</tr>`).join("");
+  const debts = report.debts.map(d => [d.patient, d.procedure, ...currencies.map(c => c === d.currency ? Number(d.amount).toFixed(2) : "-")]);
+  el.debtsTable.innerHTML = debts.length ? tableRows(debts) : `<tr><td colspan="${2+currencies.length}">Nema dugovanja za izabrani dan.</td></tr>`;
+  reportExports["daily-cash-report"] = {
+    title: `Dnevna kasa ${report.reportDate} ${report.shift}`,
+    headers: ["Stavka", ...currencies],
+    rows: [...summaryRows, ["DUŽNICI"], ["Pacijent", "Postupak", ...currencies], ...debts]
+  };
+  currentDailyCashReport = report;
+  pendingCashSave = null;
+  cashDirty = false;
+  el.save.textContent = "Sačuvaj ručne stavke";
+}
+
+function clearCashReport() {
+  cashRequest++;
+  currentDailyCashReport = null;
+  pendingCashSave = null;
+  cashDirty = false;
+  delete reportExports["daily-cash-report"];
+  const el = dailyCashElements();
+  el.save.disabled = true;
+  for (const body of [el.autoTable, el.linesTable, el.debtsTable]) body.replaceChildren();
+  for (const box of [el.cashIn, el.cashOut, el.remaining]) box.textContent = "—";
+}
+
+function canLeaveCash() {
+  return !cashDirty || window.confirm("Ručne stavke nisu sačuvane. Odbaciti izmene?");
 }
 
 async function loadDailyCashReport() {
-  const elements = dailyCashElements();
-  if (!elements.date) return;
+  if (!canLeaveCash()) return;
+  clearCashReport();
+  const sequence = cashRequest;
+  const el = dailyCashElements();
   await populateDailyCashShiftOptions();
-  if (!elements.date.value) elements.date.value = todayIsoDate();
+  if (sequence !== cashRequest) return;
+  if (!el.date.value) el.date.value = todayIsoDate();
   showDailyCashMessage("Učitavam dnevnu kasu...");
   try {
-    const report = await window.DrRosaApi.getDailyCashReport({
-      date: elements.date.value,
-      shift: elements.shift.value
-    });
+    const report = await window.DrRosaApi.getDailyCashReport({ date: el.date.value, shift: el.shift.value });
+    if (sequence !== cashRequest) return;
+    validateCashReport(report, el.date.value, el.shift.value);
     renderDailyCashReport(report);
     showDailyCashMessage("");
   } catch (error) {
-    showDailyCashMessage(error.message || "Dnevna kasa nije učitana.", true);
+    if (sequence === cashRequest) showDailyCashMessage(error.message || "Dnevna kasa nije učitana.", true);
+  }
+}
+
+function allowCashEdits(opened) {
+  const el = dailyCashElements();
+  el.save.textContent = "Sačuvaj ručne stavke";
+  el.save.disabled = opened.status === "locked";
+  for (const row of el.linesTable.rows) {
+    const line = opened.manualLines.find(item => item.itemValue === row.dataset.itemValue);
+    for (const input of row.querySelectorAll("input")) input.disabled = el.save.disabled || !(input.dataset.currency in line.amounts);
+  }
+}
+
+async function verifyPendingCashSave() {
+  const { opened, lines } = pendingCashSave;
+  const sequence = ++cashRequest;
+  const el = dailyCashElements();
+  el.save.disabled = true;
+  showDailyCashMessage("Proveravam sačuvane iznose...");
+  try {
+    const report = await window.DrRosaApi.getDailyCashReport({ date: opened.reportDate, shift: opened.shift });
+    if (sequence !== cashRequest) return;
+    validateCashReport(report, opened.reportDate, opened.shift);
+    if (report.id !== opened.id || report.revision < opened.revision) throw new Error();
+    if (report.revision > opened.revision && cashContainsChanges(report, lines)) {
+      renderDailyCashReport(report);
+      showDailyCashMessage("Provereno u bazi. Uneti iznosi su sačuvani.");
+      return;
+    }
+    pendingCashSave = null;
+    if (report.revision === opened.revision && report.status !== "locked") {
+      allowCashEdits(opened);
+      showDailyCashMessage("Upis nije potvrđen. Uneti iznosi su u obrascu. Možete ponovo sačuvati.", true);
+    } else {
+      el.save.textContent = "Sačuvaj ručne stavke";
+      showDailyCashMessage("Kasa je u međuvremenu promenjena ili zaključana. Vaš unos je još prikazan. Učitajte kasu da pregledate stanje.", true);
+    }
+  } catch {
+    if (sequence !== cashRequest) return;
+    el.save.textContent = "Proveri upis";
+    el.save.disabled = false;
+    showDailyCashMessage("Ishod upisa je nepoznat. Unos je sačuvan u obrascu. Kad se veza vrati, izaberite „Proveri upis“.", true);
   }
 }
 
 async function saveDailyCashReport() {
-  const elements = dailyCashElements();
-  if (!currentDailyCashReport) return loadDailyCashReport();
-  const lines = Array.from(elements.linesTable.querySelectorAll("tr[data-item-value]")).map(row => {
+  const el = dailyCashElements();
+  const opened = currentDailyCashReport;
+  if (!opened || el.save.disabled || opened.reportDate !== el.date.value || opened.shift !== el.shift.value) return;
+  if (pendingCashSave) return verifyPendingCashSave();
+  const lines = [];
+  for (const row of el.linesTable.rows) {
+    const original = opened.manualLines.find(line => line.itemValue === row.dataset.itemValue);
     const amounts = {};
-    row.querySelectorAll(".daily-cash-line-amount").forEach(input => {
-      amounts[input.dataset.currency] = Number(input.value || 0);
-    });
-    return {
-      itemValue: row.dataset.itemValue,
-      amounts
-    };
-  });
-
-  showDailyCashMessage("Cuvam rucne stavke...");
+    for (const input of row.querySelectorAll("input")) {
+      if (!input.reportValidity()) return;
+      const currency = input.dataset.currency;
+      const amount = Number(input.value || 0);
+      if (amount !== amountFor(original.amounts, currency)) amounts[currency] = amount;
+    }
+    if (Object.keys(amounts).length) lines.push({ itemValue: original.itemValue, amounts });
+  }
+  if (!lines.length) { cashDirty = false; return; }
+  const sequence = ++cashRequest;
+  el.save.disabled = true;
+  for (const input of el.linesTable.querySelectorAll("input")) input.disabled = true;
   try {
     const report = await window.DrRosaApi.saveDailyCashReport({
-      date: elements.date.value,
-      shift: elements.shift.value,
-      lines
+      reportId: opened.id, revision: opened.revision, date: opened.reportDate, shift: opened.shift, lines
     });
+    if (sequence !== cashRequest) return;
+    validateCashReport(report, opened.reportDate, opened.shift);
+    if (report.id !== opened.id || report.revision <= opened.revision || !cashContainsChanges(report, lines)) {
+      throw new Error("Ishod upisa nije potvrđen.");
+    }
     renderDailyCashReport(report);
     showDailyCashMessage("Dnevna kasa je sačuvana.");
   } catch (error) {
+    if (sequence !== cashRequest) return;
+    if (!error.status || error.status >= 500 || error.status === 408 || error.status === 409) {
+      pendingCashSave = { opened, lines };
+      return verifyPendingCashSave();
+    }
+    allowCashEdits(opened);
     showDailyCashMessage(error.message || "Dnevna kasa nije sačuvana.", true);
   }
 }
@@ -2381,6 +2615,21 @@ function initializeDailyCashReport() {
   elements.load.dataset.ready = "true";
   if (elements.date && !elements.date.value) elements.date.value = todayIsoDate();
   setDailyCashManualVisible(localStorage.getItem("drrosa-daily-cash-manual-visible") === "1");
+  elements.save.disabled = true;
+  window.addEventListener("beforeunload", event => {
+    if (cashDirty) { event.preventDefault(); event.returnValue = ""; }
+  });
+  elements.linesTable.addEventListener("input", () => { cashDirty = true; });
+  for (const control of [elements.date, elements.shift]) control.addEventListener("change", () => {
+    if (currentDailyCashReport?.reportDate === elements.date.value && currentDailyCashReport.shift === elements.shift.value) return;
+    if (currentDailyCashReport && !canLeaveCash()) {
+      elements.date.value = currentDailyCashReport.reportDate;
+      elements.shift.value = currentDailyCashReport.shift;
+      return;
+    }
+    clearCashReport();
+    showDailyCashMessage("Učitajte kasu za izabrani dan i smenu.");
+  });
   elements.load.addEventListener("click", loadDailyCashReport);
   elements.save?.addEventListener("click", saveDailyCashReport);
   elements.toggleManual?.addEventListener("click", () => {
@@ -2394,6 +2643,16 @@ function initializeDailyCashReport() {
   initializeReports();
   initializeReportNavigation();
   initializeExportActions();
+  setFinancialPatients = initializeFinancialFilters();
+  loadFinancialKpis();
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) loadFinancialKpis();
+    refreshExcelReportPeriod();
+  });
+  setInterval(() => {
+    if (!document.hidden && summaryDay !== todayIsoDate()) loadFinancialKpis();
+    refreshExcelReportPeriod();
+  }, 60000);
   initializeDoctorAdmin();
   initializeCodebookAdmin();
   initializeDailyCashReport();
@@ -2401,15 +2660,14 @@ function initializeDailyCashReport() {
   initializeGoogleCalendarSettings();
   initializeBackupSecurity();
   try {
-    const [records, patients, doctors, appointments, financialReport] = await Promise.all([
+    const [records, patients, doctors, appointments] = await Promise.all([
       window.DrRosaApi.getRecords(),
       window.DrRosaApi.getPatients ? window.DrRosaApi.getPatients().catch(() => []) : [],
       window.DrRosaApi.getDirectorDoctors ? window.DrRosaApi.getDirectorDoctors().catch(() => []) : [],
-      window.DrRosaApi.getAppointments ? window.DrRosaApi.getAppointments().catch(() => []) : [],
-      getReport("financial")
+      window.DrRosaApi.getAppointments ? window.DrRosaApi.getAppointments().catch(() => []) : []
     ]);
     cachedRecords = records;
-    renderDirectorKpis({ records, patients, doctors, appointments, financialReport });
+    renderDirectorKpis({ records, patients, doctors, appointments });
   } catch (error) {
     console.error("Director records load error:", error);
     cachedRecords = [];
