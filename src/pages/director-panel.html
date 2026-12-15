@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Direktor panel | Dr Rosa</title>
-  <link rel="stylesheet" href="../styles/styles.css?v=financial-reports-20261016" />
+  <link rel="stylesheet" href="../styles/styles.css?v=report-month-year-20261214" />
 </head>
 <body>
   <div class="app-shell">
@@ -39,12 +39,14 @@
 
       <section class="director-kpi-strip" aria-label="Kljucni pokazatelji ordinacije">
         <article>
-          <span>Prihod</span>
-          <strong id="director-kpi-revenue">0.00</strong>
+          <span>Prihod ovog meseca</span>
+          <strong id="director-kpi-revenue">—</strong>
+          <small id="director-kpi-period"></small>
         </article>
         <article>
-          <span>Dug</span>
-          <strong id="director-kpi-debt">0.00</strong>
+          <span>Ukupan dug</span>
+          <strong id="director-kpi-debt">—</strong>
+          <small>Svi periodi</small>
         </article>
         <article>
           <span>Pacijenti</span>
@@ -60,7 +62,8 @@
         </article>
         <article>
           <span>Dužnici</span>
-          <a class="director-kpi-link" href="all-records.html?filter=debtors"><strong id="director-kpi-debtors">0</strong></a>
+          <a class="director-kpi-link" href="all-records.html?filter=debtors"><strong id="director-kpi-debtors">—</strong></a>
+          <small>Svi periodi</small>
         </article>
         <article>
           <span>Termini ove nedelje</span>
@@ -91,7 +94,7 @@
         <button class="secondary-btn back-to-reports" type="button">← Nazad na izveštaje</button>
         <div class="section-header">
           <div>
-            <p class="eyebrow">Finansije</p>
+            <p class="eyebrow">Cela ordinacija · Svi periodi</p>
             <h2>Finansijski Izveštaj</h2>
           </div>
         </div>
@@ -107,17 +110,38 @@
           </article>
           <article class="stat-card gradient-orange">
             <h3>Naplaćeno od cene poseta</h3>
-            <p class="stat-number" id="paid-percentage">0%</p>
+            <p class="stat-number" id="paid-percentage">—</p>
           </article>
         </div>
 
         <p id="financial-valuation-note">Prihod obuhvata uplate za posete. Uplate su odvojene po valuti plaćanja, a tabela po valuti posete. Procenat naplate i dug preračunavaju se po važećim kursevima; za nepodešene EUR/USD koriste se podrazumevane vrednosti ordinacije. Starije uplate bez sačuvanog kursa koriste važeći kurs.</p>
-        <div class="list-section">
-          <div class="section-header">
-            <div>
-              <p class="eyebrow">Status naplate</p>
-              <h2>Pregled po pacijentima</h2>
+        <div class="list-section financial-patient-section">
+          <h2>Pregled po pacijentima</h2>
+          <div class="financial-filters">
+            <div class="financial-patient">
+              <label for="financial-search">Ime i prezime ili broj kartona</label>
+              <div class="financial-picker">
+                <input id="financial-search" role="combobox" aria-autocomplete="list" aria-expanded="false"
+                  aria-controls="financial-options" autocomplete="off" placeholder="Svi pacijenti" maxlength="160" disabled />
+                <button type="button" id="financial-clear" aria-label="Ukloni filter pacijenta" hidden>×</button>
+                <button type="button" id="financial-toggle" tabindex="-1" aria-label="Lista pacijenata"
+                  aria-controls="financial-options" aria-expanded="false" disabled></button>
+                <span class="financial-picker-measure" aria-hidden="true"><span id="financial-picker-measure"></span></span>
+                <div id="financial-options" class="patient-autocomplete-list" role="listbox" aria-label="Pacijenti sa posetama" hidden></div>
+              </div>
             </div>
+            <label>Dugovanje
+              <select id="financial-debt" data-preserve-scroll>
+                <option value="">Svi</option>
+                <option value="yes">Da</option>
+                <option value="no">Ne</option>
+              </select>
+            </label>
+            <button type="button" id="financial-reset" class="secondary-btn">Poništi filtere</button>
+            <div id="financial-selected-caption" hidden></div>
+          </div>
+          <div class="section-header" id="financial-results">
+            <span id="financial-count" role="status"></span>
           </div>
 
           <div class="table-wrap">
@@ -133,6 +157,7 @@
                 </tr>
               </thead>
               <tbody id="payment-table"></tbody>
+              <tfoot id="financial-totals"></tfoot>
             </table>
           </div>
         </div>
@@ -327,18 +352,18 @@
           </div>
         </div>
 
-        <div id="excel-report-summary" class="excel-report-summary"></div>
-        <div class="excel-report-toolbar">
-          <div class="excel-report-tabs" id="excel-report-tabs" aria-label="Izveštaji po tabovima"></div>
-          <label>
-            Mesec
-            <select id="excel-month-select"></select>
+        <div class="excel-report-period">
+          <label for="excel-month-select">Mesec
+            <select id="excel-month-select" data-preserve-scroll></select>
           </label>
-          <label>
-            Godina
-            <select id="excel-year-select"></select>
+          <label for="excel-year-select">Godina
+            <select id="excel-year-select" data-preserve-scroll></select>
           </label>
+          <button id="excel-current-period" class="secondary-btn" type="button">Tekući mesec</button>
         </div>
+        <div id="excel-report-summary" class="excel-report-summary"></div>
+        <p id="excel-debt-note" hidden>Dug je prikazan po mesecu posete. Iznos predstavlja preostalo dugovanje na navedeni datum.</p>
+        <div class="excel-report-tabs" id="excel-report-tabs" aria-label="Izveštaji po tabovima"></div>
 
         <div class="excel-sheet-wrap">
           <table class="excel-sheet-table" id="excel-sheet-table"></table>
@@ -401,7 +426,7 @@
             </div>
             <button class="secondary-btn" id="daily-cash-save" type="button">Sačuvaj ručne stavke</button>
           </div>
-          <p class="daily-cash-panel-note">Unesi samo iznose koji treba da se oduzmu od gotovine u kasi za izabrani dan i smenu.</p>
+          <p class="daily-cash-panel-note">Unesite ručne stavke za učitani dan i smenu.</p>
           <div class="table-wrap">
             <table class="daily-cash-table">
               <thead>
@@ -445,7 +470,7 @@
               <h2>Dug ne ulazi u kasu za tekući dan</h2>
             </div>
           </div>
-          <p class="daily-cash-panel-note">Pregled stavki koje su evidentirane kao dugovanje i ne ulaze u predaju gotovine.</p>
+          <p class="daily-cash-panel-note">Trenutni preostali dug za posete izabranog dana i smene.</p>
           <div class="table-wrap">
             <table>
               <thead>
@@ -886,11 +911,11 @@
   </div>
 
   <script src="../scripts/security-utils.js?v=required-trim-20260818"></script>
-    <script src="../scripts/api.js?v=session-login-refactor-20261012"></script>
+    <script src="../scripts/api.js?v=financial-filter-scroll-20261213"></script>
   <script src="../scripts/date-utils.js?v=manual-date-20260724"></script>
   <script src="../scripts/currency-utils.js"></script>
-  <script src="../scripts/export-utils.js"></script>
+  <script src="../scripts/export-utils.js?v=pdf-same-tab-20261215-2"></script>
   <script src="../scripts/procedure-catalog.js"></script>
-  <script src="../scripts/director-reports.js?v=financial-reports-20261015"></script>
+  <script src="../scripts/director-reports.js?v=pazari-daily-20261215"></script>
 </body>
 </html>

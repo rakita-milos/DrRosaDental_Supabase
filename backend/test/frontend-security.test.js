@@ -376,7 +376,7 @@ test('new entry shows paginated previous patient payments separately from curren
   assert.match(newEntrySource, /loadPreviousPaymentsPage\(page \+ 1, \{ prefetch: true \}\)/);
   assert.match(newEntrySource, /refreshPreviousPaymentsForPatient\(\{ force: true \}\)/);
   assert.match(newEntrySource, /patientPaymentHistory\.limit: 5|limit: 5/);
-  assert.match(newEntrySource, /paymentParts: paymentParts\.map\(normalizedPaymentPart\)\.filter/);
+  assert.match(newEntrySource, /paymentParts: newPaymentParts/);
 });
 
 test('new entry adds debt payments only from indebted previous visit rows', () => {
@@ -394,7 +394,7 @@ test('new entry adds debt payments only from indebted previous visit rows', () =
   assert.match(apiSource, /async function addRecordPaymentPart\(recordId, paymentPart\)/);
   assert.match(apiSource, /paymentRequest\(`\/records\/\$\{recordId\}\/payment-parts`/);
   assert.match(newEntrySource, /patientPaymentHistory\.cache\.clear\(\)/);
-  assert.match(newEntrySource, /paymentParts: paymentParts\.map\(normalizedPaymentPart\)\.filter/);
+  assert.match(newEntrySource, /const newPaymentParts = paymentParts\.slice\(savedPayment\?\.count \|\| 0\)\.map\(normalizedPaymentPart\)\.filter/);
 });
 
 test('new entry edit mode fetches the exact record before rendering payments', () => {
@@ -595,7 +595,7 @@ test('dashboard shows debtors above priorities with direct payment actions', () 
   assert.ok(prioritiesIndex > debtorsPanelIndex);
   assert.match(indexPageSource, /class="dashboard-side-stack"/);
   assert.match(indexPageSource, /script\.js\?v=[^"\s]+/);
-  assert.match(dashboardSource, /return \["dugovanje", "delimično"\]\.includes\(payment\) \|\| Number\(record\.amountDue \|\| 0\) > 0/);
+  assert.match(dashboardSource, /return Number\(record\.amountDue \?\? record\.amount_due \?\? 0\) > 0/);
   assert.match(dashboardSource, /function dashboardDebtorRows\(records\)/);
   assert.match(dashboardSource, /records\.filter\(paymentIsDebt\)/);
   assert.match(dashboardSource, /function dashboardDebtorRowsFromSummaries\(debtorSummaries\)/);
@@ -661,7 +661,7 @@ test('new patient page keeps quick entry fields visible and hides optional detai
   assert.match(newPatientPageSource, /id="initial-condition-editor" class="initial-condition-section"/);
   assert.match(newPatientSource, /function setExtraFieldsOpen\(open\)/);
   assert.match(newPatientSource, /hasAdditionalPatientDetails\(patient, chartEntries\)/);
-  assert.match(newPatientSource, /setExtraFieldsOpen\(false\)/);
+  assert.doesNotMatch(newPatientSource, /setExtraFieldsOpen\(false\)/);
 });
 
 test('new patient creation continues to new entry without exposing patient id in the URL', () => {
@@ -734,7 +734,8 @@ test('frontend create forms guard against duplicate submissions', () => {
   assert.match(calendarSource, /event\.currentTarget\.dataset\.drrosaBusy === "1"/);
 
   assert.match(publicBookingSource, /public-booking-form/);
-  assert.match(publicBookingSource, /event\.currentTarget\.dataset\.drrosaBusy === "1"/);
+  assert.match(publicBookingSource, /const form = event\.currentTarget/);
+  assert.match(publicBookingSource, /form\.dataset\.drrosaBusy === "1"/);
 
   assert.match(patientDashboardSource, /async function runLockedFormSubmit\(event, callback/);
   [

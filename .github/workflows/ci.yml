@@ -8,7 +8,7 @@ on:
 
 jobs:
   build-and-audit:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     services:
       postgres:
         image: postgres:17-alpine
@@ -53,10 +53,14 @@ jobs:
         working-directory: ./backend
         run: |
           npm ci
-      - name: Run npm audit (backend)
+      - name: Install dependencies (Vercel)
+        run: npm ci --omit=dev
+      - name: Audit Vercel production dependencies
+        run: npm audit --omit=dev --audit-level=moderate
+      - name: Audit backend production dependencies
         working-directory: ./backend
         run: |
-          npm audit --audit-level=moderate
+          npm audit --omit=dev --audit-level=moderate
       - name: Apply isolated test database migrations and seed data
         working-directory: ./backend
         run: |
@@ -83,3 +87,6 @@ jobs:
           PLAYWRIGHT_VERIFY_PASSWORD_LOGIN: "1"
         run: |
           npm test -- --reporter=list
+      - name: Run browser session tests with synthetic routes
+        working-directory: ./tests/playwright
+        run: npx playwright test -c session-ui.config.js --reporter=list

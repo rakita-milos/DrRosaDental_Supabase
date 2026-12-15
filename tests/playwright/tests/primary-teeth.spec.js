@@ -225,11 +225,21 @@ test('new patient can record primary initial condition and status on a phone', a
 test('partial patient save supports persisted edits, deletion and retry without duplicating the patient', async ({ page, request, baseURL }) => {
   await authenticate(page, 'director');
   page.on('dialog', dialog => dialog.dismiss());
-  await page.goto('/src/pages/new-patient.html');
+  let finishVerification;
+  const verification = new Promise(resolve => { finishVerification = resolve; });
+  await page.route('**/api/auth/verify', async route => {
+    await verification;
+    await route.continue();
+  }, { times: 1 });
   const firstName = `${PREFIX}Retry${Date.now()}`;
-  await page.locator('#first-name').fill(firstName);
-  await page.locator('#last-name').fill('Retry');
-  await page.locator('#toggle-patient-extra-fields').click();
+  try {
+    await page.goto('/src/pages/new-patient.html');
+    await page.locator('#first-name').fill(firstName);
+    await page.locator('#last-name').fill('Retry');
+    await page.locator('#toggle-patient-extra-fields').click();
+  } finally {
+    finishVerification();
+  }
   const editor = page.locator('#initial-condition-editor');
   await editor.locator('[data-tooth="11"]').click();
   await editor.locator('.condition-notes').fill('Original condition');

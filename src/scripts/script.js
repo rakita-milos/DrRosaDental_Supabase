@@ -29,8 +29,7 @@ function formatDate(rawDate) {
 }
 
 function paymentIsDebt(record) {
-  const payment = String(record.paymentStatus || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
-  return ["dugovanje", "delimično"].includes(payment) || Number(record.amountDue || 0) > 0;
+  return Number(record.amountDue ?? record.amount_due ?? 0) > 0;
 }
 
 function isToday(rawDate) {
@@ -149,7 +148,7 @@ function patientDebtSummary(records, appointment) {
 }
 
 function renderDueSummary(records) {
-  const uniqueDebtors = new Set(records.filter(paymentIsDebt).map(record => record.patient)).size;
+  const uniqueDebtors = new Set(records.filter(paymentIsDebt).map(record => record.patientId || record.patient_id || record.patient)).size;
   const debtorsCountEl = document.getElementById("debtors-count");
   if (debtorsCountEl) debtorsCountEl.textContent = uniqueDebtors;
 }

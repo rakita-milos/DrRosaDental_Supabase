@@ -30,6 +30,7 @@ function recordsListSql({ search = '', patientId = null, limit = null, offset = 
       COALESCE(pay.amount, 0) as amount_due,
       COALESCE(pay.amount_paid, 0) as amount_paid,
       COALESCE(pay.currency, 'RSD') as currency,
+      COALESCE(pay.revision, 0) as payment_revision,
       pay.payment_status,
       vr.notes
     FROM visit_records vr
@@ -78,6 +79,7 @@ function recordByIdSql() {
       COALESCE(pay.amount, 0) as amount_due,
       COALESCE(pay.amount_paid, 0) as amount_paid,
       COALESCE(pay.currency, 'RSD') as currency,
+      COALESCE(pay.revision, 0) as payment_revision,
       pay.payment_status,
       vr.notes
     FROM visit_records vr
@@ -160,7 +162,7 @@ function patientSummaryFilters(options = {}) {
     conditions.push("date_trunc('month', vr.visit_date::date) = date_trunc('month', CURRENT_DATE)");
   }
   if (payment === 'debtors') {
-    conditions.push("(COALESCE(pay.amount, 0) > 0 OR lower(COALESCE(pay.payment_status, '')) IN ('dugovanje', 'delimično', 'delimicno'))");
+    conditions.push('pay.amount > 0');
   } else if (payment) {
     conditions.push('pay.payment_status = ?');
     params.push(payment);
@@ -193,8 +195,7 @@ function patientSummariesSql(options = {}) {
           vr.visit_date,
           vr.shift,
           COALESCE(pay.amount, 0) AS amount_due,
-          COALESCE(pay.currency, 'RSD') AS currency,
-          COALESCE(pay.payment_status, '') AS payment_status
+          COALESCE(pay.currency, 'RSD') AS currency
         FROM visit_records vr
         JOIN doctors d ON vr.doctor_id = d.id
         LEFT JOIN payments pay ON vr.id = pay.visit_record_id
@@ -215,7 +216,7 @@ function patientSummariesSql(options = {}) {
             ORDER BY amount_due DESC, visit_date DESC, id DESC
           ) AS debt_rank
         FROM matching_records
-        WHERE amount_due > 0 OR lower(payment_status) IN ('dugovanje', 'delimično', 'delimicno')
+        WHERE amount_due > 0
       )
       SELECT
         p.id AS patient_id,
@@ -224,7 +225,7 @@ function patientSummariesSql(options = {}) {
         p.first_name || ' ' || p.last_name AS patient_name,
         COUNT(mr.id)::int AS visits,
         MAX(mr.visit_date) AS last_visit,
-        COALESCE(BOOL_OR(mr.amount_due > 0 OR lower(mr.payment_status) IN ('dugovanje', 'delimično', 'delimicno')), false) AS has_debt,
+        COALESCE(BOOL_OR(mr.amount_due > 0), false) AS has_debt,
         COALESCE((
           SELECT jsonb_object_agg(dt.currency, dt.total_debt)
           FROM debt_totals dt
@@ -256,7 +257,7 @@ function createPostgresRecordsRepository(pool, inTransaction = false) {
   return {
     withRecordForUpdate(id, callback) {
       return transaction(async client => {
-        const current = await queryOne(client, 'SELECT * FROM visit_records WHERE id = ? FOR UPDATE', [id]);
+        const current = await queryOne(client, 'SELECT *, visit_date::text AS visit_date FROM visit_records WHERE id = ? FOR UPDATE', [id]);
         return callback({ current, records: createPostgresRecordsRepository(client, true), client });
       });
     },
@@ -299,20 +300,22 @@ function createPostgresRecordsRepository(pool, inTransaction = false) {
 
     paymentPartsForRecord(visitRecordId) {
       return queryMany(pool, `
-        SELECT id, amount, currency, exchange_rate_to_rsd, amount_rsd, payment_method, payment_date, notes
+        SELECT id, amount, currency, exchange_rate_to_rsd, amount_rsd, payment_method,
+               payment_date::text AS payment_date, receipt_shift, use_actual_payment_date, notes
         FROM payment_parts
         WHERE visit_record_id = ?
-        ORDER BY payment_date, id
+        ORDER BY use_actual_payment_date, payment_date, id
       `, [visitRecordId]);
     },
 
     paymentPartsForRecords(visitRecordIds) {
       if (!Array.isArray(visitRecordIds) || visitRecordIds.length === 0) return [];
       return queryMany(pool, `
-        SELECT id, visit_record_id, amount, currency, exchange_rate_to_rsd, amount_rsd, payment_method, payment_date, notes
+        SELECT id, visit_record_id, amount, currency, exchange_rate_to_rsd, amount_rsd, payment_method,
+               payment_date::text AS payment_date, receipt_shift, use_actual_payment_date, notes
         FROM payment_parts
         WHERE visit_record_id = ANY(?::int[])
-        ORDER BY visit_record_id, payment_date, id
+        ORDER BY visit_record_id, use_actual_payment_date, payment_date, id
       `, [visitRecordIds]);
     },
 
@@ -336,7 +339,7 @@ function createPostgresRecordsRepository(pool, inTransaction = false) {
           INSERT INTO payments (visit_record_id, patient_id, amount, amount_paid, currency, payment_status)
           VALUES (?, ?, ?, ?, ?, ?)
         `, [visitId, record.patientId, paymentSummary.amountDue, paymentSummary.amountPaid, record.currency, paymentSummary.paymentStatus]);
-        await replacePaymentPartsPostgres(client, { paymentId, visitRecordId: visitId, patientId: record.patientId, paymentParts });
+        await insertPaymentParts(client, { paymentId, visitRecordId: visitId, patientId: record.patientId, paymentParts });
         await insertTreatmentsPostgres(client, visitId, treatments);
         return Number(visitId);
       });
@@ -361,40 +364,22 @@ function createPostgresRecordsRepository(pool, inTransaction = false) {
       });
     },
 
-    async upsertPayment({ visitRecordId, patientId, payment, paymentSummary, paymentParts, currency }) {
-      if (!payment) {
-        const paymentId = await insertReturningId(pool, `
-          INSERT INTO payments (visit_record_id, patient_id, amount, amount_paid, currency, payment_status)
-          VALUES (?, ?, ?, ?, ?, ?)
-        `, [visitRecordId, patientId, paymentSummary.amountDue, paymentSummary.amountPaid, currency, paymentSummary.paymentStatus]);
-        await replacePaymentPartsPostgres(pool, { paymentId, visitRecordId, patientId, paymentParts });
-        return;
-      }
-      await execute(pool, `
-        UPDATE payments
-        SET amount = ?, amount_paid = ?, currency = ?, payment_status = ?
-        WHERE visit_record_id = ?
-      `, [paymentSummary.amountDue, paymentSummary.amountPaid, currency, paymentSummary.paymentStatus, visitRecordId]);
-      await replacePaymentPartsPostgres(pool, { paymentId: payment.id, visitRecordId, patientId, paymentParts });
-    },
-
-    appendPaymentPart({ payment, visitRecordId, patientId, paymentPart, paymentSummary, currency }) {
+    savePaymentChange({ payment, visitRecordId, patientId, paymentParts, paymentSummary, currency }) {
       return transaction(async client => {
         let paymentId = payment?.id;
         if (!paymentId) {
           paymentId = await insertReturningId(client, `
-            INSERT INTO payments (visit_record_id, patient_id, amount, amount_paid, currency, payment_status)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO payments (visit_record_id, patient_id, amount, amount_paid, currency, payment_status, revision)
+            VALUES (?, ?, ?, ?, ?, ?, 1)
           `, [visitRecordId, patientId, paymentSummary.amountDue, paymentSummary.amountPaid, currency, paymentSummary.paymentStatus]);
         } else {
           await execute(client, `
             UPDATE payments
-            SET amount = ?, amount_paid = ?, currency = ?, payment_status = ?
+            SET amount = ?, amount_paid = ?, currency = ?, payment_status = ?, revision = revision + 1
             WHERE id = ?
           `, [paymentSummary.amountDue, paymentSummary.amountPaid, currency, paymentSummary.paymentStatus, paymentId]);
         }
-        await execute(client, paymentPartInsertSql(), paymentPartParams({ paymentId, visitRecordId, patientId, part: paymentPart }));
-        return Number(paymentId);
+        await insertPaymentParts(client, { paymentId, visitRecordId, patientId, paymentParts });
       });
     },
 
@@ -404,8 +389,7 @@ function createPostgresRecordsRepository(pool, inTransaction = false) {
   };
 }
 
-async function replacePaymentPartsPostgres(client, { paymentId, visitRecordId, patientId, paymentParts }) {
-  await execute(client, 'DELETE FROM payment_parts WHERE payment_id = ?', [paymentId]);
+async function insertPaymentParts(client, { paymentId, visitRecordId, patientId, paymentParts }) {
   for (const part of paymentParts) {
     await execute(client, paymentPartInsertSql(), paymentPartParams({ paymentId, visitRecordId, patientId, part }));
   }
@@ -415,8 +399,8 @@ function paymentPartInsertSql() {
   return `
     INSERT INTO payment_parts (
       payment_id, visit_record_id, patient_id, amount, currency, exchange_rate_to_rsd,
-      amount_rsd, payment_method, payment_date, notes
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      amount_rsd, payment_method, payment_date, notes, use_actual_payment_date, receipt_shift
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `;
 }
 
@@ -431,7 +415,9 @@ function paymentPartParams({ paymentId, visitRecordId, patientId, part }) {
     part.amountRsd,
     part.paymentMethod,
     part.paymentDate,
-    part.notes
+    part.notes,
+    part.useActualPaymentDate !== false,
+    part.receiptShift || null
   ];
 }
 

@@ -2,6 +2,7 @@ const assert = require('node:assert');
 const { readFileSync } = require('node:fs');
 const path = require('node:path');
 const { test } = require('node:test');
+const { syncCalendarEvent } = require('../services/google-calendar-sync-service');
 
 const serverSource = readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
 const googleSyncServiceSource = readFileSync(path.join(__dirname, '..', 'services', 'google-calendar-sync-service.js'), 'utf8');
@@ -14,6 +15,38 @@ const calendarSource = readFileSync(path.join(__dirname, '..', '..', 'src', 'scr
 const calendarPageSource = readFileSync(path.join(__dirname, '..', '..', 'src', 'pages', 'calendar.html'), 'utf8');
 const stylesSource = readFileSync(path.join(__dirname, '..', '..', 'src', 'styles', 'styles.css'), 'utf8');
 const vercelSource = readFileSync(path.join(__dirname, '..', '..', 'vercel.json'), 'utf8');
+
+test('Google outbound recovers a lost response using the same event ID without duplicating the booking', async () => {
+  const item = { id: 1, appointment_id: 42, appointment_status: 'scheduled' };
+  const payload = { summary: 'Termin', extendedProperties: { private: { drrosaSource: 'drrosa', drrosaAppointmentId: '42' } } };
+  const events = new Map();
+  const submitted = [];
+  const call = async (method, endpoint, body) => {
+    if (method === 'POST') {
+      submitted.push(body.id);
+      if (events.has(body.id)) throw Object.assign(new Error('Already exists'), { status: 409 });
+      events.set(body.id, { ...body });
+      throw new Error('Response lost on network');
+    }
+    if (endpoint.includes('privateExtendedProperty')) return { items: [] }; // Search may lag behind creation.
+    if (method === 'GET') return events.get(endpoint.split('/').at(-1));
+    if (method === 'PATCH') return {};
+    assert.fail(`Unexpected request ${method}`);
+  };
+  const args = { item, calendarId: 'synthetic@example.com', payload, call };
+  await assert.rejects(syncCalendarEvent(args), /Response lost/);
+  assert.equal(await syncCalendarEvent(args), submitted[0]);
+  assert.deepEqual(submitted, [submitted[0], submitted[0]]);
+  assert.equal(events.size, 1);
+});
+
+test('Google outbound never creates an event for an already cancelled appointment', async () => {
+  const item = { id: 2, appointment_id: 42, appointment_status: 'cancelled' };
+  const calls = [];
+  const call = async method => { calls.push(method); return { items: [] }; };
+  assert.equal(await syncCalendarEvent({ item, calendarId: 'synthetic', payload: {}, call }), null);
+  assert.deepEqual(calls, ['GET']);
+});
 
 test('Google pull imports external calendar events instead of filtering them out', () => {
   assert.match(serverSource, /async function importAppointmentFromGoogleEvent\(event, times, colorContext\)/);
@@ -271,7 +304,7 @@ test('Google all-day GO events are imported as doctor absence instead of patient
   assert.match(serverSource, /function doctorFromGoogleTitle\(event\)/);
   assert.match(serverSource, /googleNotesForEvent\(event, times\.googleEventType\)/);
   assert.match(serverSource, /Ovaj dogadjaj ne blokira stolice/);
-  assert.match(calendarRepoSource, /const filters = \['a\.starts_at < \?', 'a\.ends_at > \?'\]/);
+  assert.match(calendarRepoSource, /const filters = \[\s*'a\.starts_at < \?',\s*'a\.ends_at > \?'/);
   assert.match(calendarSource, /parseLocalDateTime\(item\.startsAt\) < dayEnd && parseLocalDateTime\(item\.endsAt\) > dayStart/);
   assert.match(calendarSource, /function weekVisibleAbsences\(days\)/);
   assert.match(calendarSource, /parseLocalDateTime\(appointment\.startsAt\) < weekEnd && parseLocalDateTime\(appointment\.endsAt\) > weekStart/);

@@ -1,3 +1,55 @@
+const { createHash } = require('node:crypto');
+
+async function syncCalendarEvent({ item, calendarId, payload, call }) {
+  const eventsPath = `/calendars/${encodeURIComponent(calendarId)}/events`;
+  const eventPath = id => `${eventsPath}/${encodeURIComponent(id)}`;
+  const labelQuery = payload.eventLabelId ? '?eventLabelVersion=1' : '';
+  const appointmentId = String(item.appointment_id);
+  const owned = event => event?.extendedProperties?.private?.drrosaSource === 'drrosa'
+    && event.extendedProperties.private.drrosaAppointmentId === appointmentId;
+  let eventId = item.google_event_id;
+  if (!eventId) {
+    const search = new URLSearchParams({
+      privateExtendedProperty: `drrosaAppointmentId=${appointmentId}`,
+      maxResults: '2'
+    });
+    const result = await call('GET', `${eventsPath}?${search}`);
+    const matches = (result.items || []).filter(event => owned(event) && event.status !== 'cancelled');
+    if (result.nextPageToken || matches.length > 1) throw new Error('Više Google događaja odgovara istom terminu.');
+    eventId = matches[0]?.id || null;
+  }
+
+  if (item.appointment_status === 'cancelled') {
+    if (eventId) {
+      await call('DELETE', eventPath(eventId)).catch(error => {
+        if (![404, 410].includes(error.status)) throw error;
+      });
+    }
+    return null;
+  }
+  if (eventId) {
+    try {
+      await call('PATCH', `${eventPath(eventId)}${labelQuery}`, payload);
+      return eventId;
+    } catch (error) {
+      if (![404, 410].includes(error.status)) throw error;
+    }
+  }
+
+  // The job ID keeps retries deterministic and gives a reactivated appointment a new event ID.
+  const stableId = createHash('sha256').update(`${calendarId}:${appointmentId}:${item.id}`).digest('hex');
+  try {
+    const created = await call('POST', eventsPath + labelQuery, { ...payload, id: stableId });
+    return created.id || stableId;
+  } catch (error) {
+    if (error.status !== 409) throw error;
+    const existing = await call('GET', eventPath(stableId));
+    if (!owned(existing) || existing.status === 'cancelled') throw error;
+    await call('PATCH', `${eventPath(stableId)}${labelQuery}`, payload);
+    return stableId;
+  }
+}
+
 function createGoogleCalendarSyncService({
   cleanText,
   normalizeIsoDateTime,
@@ -117,5 +169,6 @@ function createGoogleCalendarSyncService({
 }
 
 module.exports = {
-  createGoogleCalendarSyncService
+  createGoogleCalendarSyncService,
+  syncCalendarEvent
 };

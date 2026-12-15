@@ -370,7 +370,7 @@ test("regression: split payment without total amount shows actionable error", as
   await page.locator(".payment-part-row").nth(0).locator(".payment-part-currency").selectOption("EUR");
 
   await page.getByRole("button", { name: /Sa.uvaj unos/i }).click();
-  await expect(page.locator(".form-alert")).toContainText(/Ukupno za naplatu/i);
+  await expect(page.locator("#entry-basics-section .form-alert")).toContainText(/Ukupno za naplatu/i);
   await updateCodebookItem(request, baseURL, procedureItem.id, { ...procedureItem, isActive: false });
   await updateCodebookItem(request, baseURL, activityItem.id, { ...activityItem, isActive: false });
 });
@@ -386,11 +386,6 @@ test("regression: daily cash report counts only physical cash and manual outflow
   };
   const created = await createPatient(request, baseURL, patient, "staff");
 
-  await apiPut(request, baseURL, "/api/director/daily-cash-report", {
-    date: reportDate,
-    shift: reportShift,
-    lines: []
-  }, "director");
 
   await createRecord(request, baseURL, {
     patientId: created.id,
@@ -416,6 +411,8 @@ test("regression: daily cash report counts only physical cash and manual outflow
   await apiPut(request, baseURL, "/api/director/daily-cash-report", {
     date: reportDate,
     shift: reportShift,
+    reportId: report.id,
+    revision: report.revision,
     lines: [
       { itemValue: "Kurir", amounts: { RSD: 800, EUR: 0 } }
     ]

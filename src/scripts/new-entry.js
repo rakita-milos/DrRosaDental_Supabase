@@ -77,6 +77,7 @@ const inputs = {
   previousDebtPaymentAmount: document.getElementById("previous-debt-payment-amount"),
   previousDebtPaymentCurrency: document.getElementById("previous-debt-payment-currency"),
   previousDebtPaymentMethod: document.getElementById("previous-debt-payment-method"),
+  previousDebtReceiptShift: document.getElementById("previous-debt-receipt-shift"),
   previousDebtPaymentDate: document.getElementById("previous-debt-payment-date"),
   cancelPreviousDebtPayment: document.getElementById("cancel-previous-debt-payment"),
   shift: document.getElementById("shift"),
@@ -92,6 +93,7 @@ let selectedTeeth = new Set();
 let initialConditionEntries = [];
 let toothStateEvents = [];
 let paymentParts = [];
+let savedPayment = null;
 let patientPaymentHistory = {
   patientId: null,
   page: 1,
@@ -583,8 +585,9 @@ function openRecordInForm(record) {
   updateAmountDueLimit();
   paymentParts = (record.paymentParts || []).map(normalizedPaymentPart);
   if (!paymentParts.length && Number(record.amountPaid || 0) > 0) {
-    paymentParts = [normalizedPaymentPart({ amount: record.amountPaid, currency: record.currency || paymentCurrency() })];
+    paymentParts = [normalizedPaymentPart({ amount: record.amountPaid, currency: record.currency || paymentCurrency(), paymentDate: record.lastVisit })];
   }
+  savedPayment = { count: paymentParts.length, revision: record.paymentRevision, total: inferredTotal, currency: paymentCurrency() };
   updatePaymentCalculation();
   updatePreview();
   showAlert("Pregled je otvoren sa postojećim podacima.");
@@ -695,7 +698,7 @@ function renderPreviousPaymentsPage(data) {
       const hasDebt = Number(item.debt || 0) > 0.009;
       rows.push(`
         <tr class="${index === 0 ? "payment-history-visit-row" : "payment-history-part-row"}">
-          <td>${index === 0 ? escapeHtml(formatDate(item.visitDate)) : ""}</td>
+          <td>${part.useActualPaymentDate ? escapeHtml(formatDate(part.paymentDate)) : index === 0 ? escapeHtml(formatDate(item.visitDate)) : ""}</td>
           <td>${escapeHtml(formatMoney(amount, currency))}</td>
           <td>${escapeHtml(currency)}</td>
           <td>${rate > 0 ? escapeHtml(rate.toFixed(2)) : "-"}</td>
@@ -721,6 +724,7 @@ function renderPreviousPaymentsPage(data) {
 function renderDebtPaymentFormOptions(record) {
   const currencySelect = inputs.previousDebtPaymentCurrency;
   const methodSelect = inputs.previousDebtPaymentMethod;
+  inputs.previousDebtReceiptShift.innerHTML = receiptShiftOptions(inputs.shift.value);
   if (currencySelect) {
     const currencies = availableCurrencyCodes();
     const selected = record?.currency || "RSD";
@@ -737,7 +741,7 @@ function openPreviousDebtPaymentForm(record) {
   renderDebtPaymentFormOptions(record);
   if (inputs.previousDebtRecordId) inputs.previousDebtRecordId.value = record.recordId || "";
   if (inputs.previousDebtPaymentAmount) inputs.previousDebtPaymentAmount.value = Number(record.debt || 0).toFixed(2);
-  setDateInputValue(inputs.previousDebtPaymentDate, record.visitDate || todayInputDate());
+  setDateInputValue(inputs.previousDebtPaymentDate, todayInputDate());
   if (inputs.previousDebtPaymentContext) {
     inputs.previousDebtPaymentContext.textContent = `Poseta ${formatDate(record.visitDate)} - dug ${formatMoney(record.debt || 0, record.currency || "RSD")}`;
   }
@@ -753,6 +757,7 @@ function openPreviousDebtPaymentForm(record) {
     inputs.previousDebtPaymentAmount.value = pending.amount;
     inputs.previousDebtPaymentCurrency.value = pending.currency;
     inputs.previousDebtPaymentMethod.value = pending.paymentMethod;
+    inputs.previousDebtReceiptShift.value = pending.receiptShift || '';
     setDateInputValue(inputs.previousDebtPaymentDate, pending.paymentDate);
     setPreviousDebtPaymentControlsEnabled(false);
     if (inputs.previousDebtPaymentContext) inputs.previousDebtPaymentContext.textContent = `Ishod uplate od ${formatMoney(pending.amount, pending.currency)} nije potvrđen. Proverite prethodni pokušaj pre nove uplate.`;
@@ -883,6 +888,7 @@ function setPreviousDebtPaymentControlsEnabled(enabled) {
     inputs.previousDebtPaymentAmount,
     inputs.previousDebtPaymentCurrency,
     inputs.previousDebtPaymentMethod,
+    inputs.previousDebtReceiptShift,
     inputs.previousDebtPaymentDate,
     dateDisplayInputFor(inputs.previousDebtPaymentDate)
   ].filter(Boolean).forEach(control => {
@@ -897,12 +903,18 @@ function availableCurrencyCodes() {
   return Array.from(new Set([...selectCodes, ...utilityCodes, "EUR", "RSD", "USD"]));
 }
 
+function receiptShiftOptions(selected = "") {
+  return [new Option("Odaberite smenu", ""), ...Array.from(inputs.shift.options).filter(o => o.value)]
+    .map(o => `<option value="${escapeAttribute(o.value)}"${o.value === selected ? " selected" : ""}>${escapeHtml(o.text)}</option>`).join("");
+}
+
 function normalizedPaymentPart(part = {}) {
   return {
     amount: Math.max(0, Number(part.amount || 0)),
     currency: String(part.currency || paymentCurrency() || "RSD").toUpperCase(),
     paymentMethod: part.paymentMethod || part.payment_method || "Gotovina",
     paymentDate: part.paymentDate || part.payment_date || todayInputDate(),
+    receiptShift: part.receiptShift || null,
     notes: part.notes || ""
   };
 }
@@ -946,6 +958,7 @@ function suggestedPaymentPart({ currency = paymentCurrency() } = {}) {
     amount: amount > 0 ? amount.toFixed(2) : 0,
     currency,
     paymentMethod: "Gotovina",
+    receiptShift: inputs.shift.value,
     paymentDate: todayInputDate()
   });
 }
@@ -977,6 +990,7 @@ function paymentPartFromRow(row) {
     currency: row.querySelector(".payment-part-currency")?.value,
     paymentMethod: row.querySelector(".payment-part-method")?.value,
     paymentDate: row.querySelector(".payment-part-date")?.value,
+    receiptShift: row.querySelector(".payment-part-shift")?.value,
     notes: paymentParts[index]?.notes || ""
   });
 }
@@ -994,6 +1008,8 @@ function renderPaymentParts() {
   const methods = paymentMethodItems.length ? paymentMethodItems : [{ value: "Gotovina", label: "Gotovina" }];
   inputs.paymentPartsList.innerHTML = paymentParts.length ? paymentParts.map((part, index) => {
     const normalized = normalizedPaymentPart(part);
+    const locked = index < (savedPayment?.count || 0);
+    const disabled = locked ? " disabled" : "";
     const currencyOptions = currencies.map(currency => `<option value="${escapeHtml(currency)}"${currency === normalized.currency ? " selected" : ""}>${escapeHtml(currency)}</option>`).join("");
     const rowMethods = methods.some(method => method.value === normalized.paymentMethod)
       ? methods
@@ -1004,23 +1020,26 @@ function renderPaymentParts() {
         <span class="payment-part-number">#${index + 1}</span>
         <label>
           Iznos
-          <input class="payment-part-amount" type="number" min="0" step="0.01" value="${Number(normalized.amount || 0) || ""}" />
+          <input class="payment-part-amount" type="number" min="0" step="0.01" value="${Number(normalized.amount || 0) || ""}"${disabled} />
         </label>
         <label>
           Valuta
-          <select class="payment-part-currency" data-previous-currency="${escapeHtml(normalized.currency)}">${currencyOptions}</select>
+          <select class="payment-part-currency" data-previous-currency="${escapeHtml(normalized.currency)}"${disabled}>${currencyOptions}</select>
         </label>
         <label>
           Nacin
-          <select class="payment-part-method">
+          <select class="payment-part-method"${disabled}>
             ${methodOptions}
           </select>
         </label>
         <label>
           Datum
-          <input class="payment-part-date" type="date" value="${escapeHtml(normalized.paymentDate)}" />
+          <input class="payment-part-date" type="date" value="${escapeHtml(normalized.paymentDate)}"${disabled} />
         </label>
-        <button class="danger-btn payment-part-remove" type="button" aria-label="Obrisi uplatu">×</button>
+        <label>Smena uplate
+          <select class="payment-part-shift"${disabled}>${receiptShiftOptions(normalized.receiptShift || (locked ? "" : inputs.shift.value))}</select>
+        </label>
+        ${locked ? "" : '<button class="danger-btn payment-part-remove" type="button" aria-label="Obrisi uplatu">×</button>'}
       </div>
     `;
   }).join("") : `<div class="payment-empty-state">Nema dodatih uplata. Dug ce biti jednak ukupnoj ceni.</div>`;
@@ -1052,6 +1071,7 @@ function renderPaymentParts() {
     });
     methodSelect?.addEventListener("change", updatePart);
     dateInput?.addEventListener("change", updatePart);
+    row.querySelector('.payment-part-shift')?.addEventListener('change', updatePart);
     row.querySelector(".payment-part-remove")?.addEventListener("click", () => {
       paymentParts.splice(index, 1);
       updatePaymentCalculation();
@@ -1761,7 +1781,8 @@ inputs.previousDebtPaymentForm?.addEventListener("submit", async event => {
       amount,
       currency: inputs.previousDebtPaymentCurrency?.value || selectedDebtPaymentRecord?.currency || "RSD",
       paymentMethod: inputs.previousDebtPaymentMethod?.value || "Gotovina",
-      paymentDate: inputs.previousDebtPaymentDate?.value || selectedDebtPaymentRecord?.visitDate || todayInputDate()
+      receiptShift: inputs.previousDebtReceiptShift.value,
+      paymentDate: inputs.previousDebtPaymentDate?.value || todayInputDate()
     });
     if (isCurrentForm()) closePreviousDebtPaymentForm();
     patientPaymentHistory.cache.clear();
@@ -2167,6 +2188,9 @@ form.addEventListener("submit", async (event) => {
   const summary = paymentSummary();
   const amountDueValue = summary.debt;
   const amountPaidValue = summary.paid;
+  const newPaymentParts = paymentParts.slice(savedPayment?.count || 0).map(normalizedPaymentPart).filter(part => part.amount > 0);
+  const changesPayment = !savedPayment || newPaymentParts.length > 0
+    || summary.total !== savedPayment.total || summary.currency !== savedPayment.currency;
   if (!patientNameValue || !inputs.lastVisit.value || (!hasGeneralSelection && !hasTreatments && !hasVisitNote)) {
     showAlert("Ispunite pacijenta, datum i dodajte rad na mapi zuba, izaberite postupak bez mape zuba ili unesite napomenu.", "error", { persist: true, scroll: true });
     return;
@@ -2178,12 +2202,12 @@ form.addEventListener("submit", async (event) => {
     showAlert("Iznos duga ne može biti veći od ukupne cene svih radova.", "error", { persist: true, scroll: true });
     return;
   }
-  if (summary.total <= 0 && summary.rawPaid > 0) {
+  if (changesPayment && summary.total <= 0 && summary.rawPaid > 0) {
     showAlert("Unesite ukupno za naplatu pre dodavanja uplata.", "error", { persist: true, scroll: true });
     inputs.totalAmount?.focus();
     return;
   }
-  if (summary.rawPaid > currentVisitTotal() + 0.01) {
+  if (changesPayment && summary.rawPaid > currentVisitTotal() + 0.01) {
     updatePaymentCalculation();
     showAlert("Plaćeni iznos ne može biti veći od ukupne cene.", "error", { persist: true, scroll: true });
     return;
@@ -2235,7 +2259,7 @@ form.addEventListener("submit", async (event) => {
     amountDue: amountDueValue,
     amountPaid: amountPaidValue,
     currency: inputs.currency.value,
-    paymentParts: paymentParts.map(normalizedPaymentPart).filter(part => part.amount > 0),
+    paymentParts: newPaymentParts,
     shift: inputs.shift.value,
     note: inputs.note.value.trim() || "-",
     generalTreatments,
@@ -2244,7 +2268,13 @@ form.addEventListener("submit", async (event) => {
 
   try {
     if (recordParam) {
-      await window.DrRosaApi.updateRecord(recordParam, newRecord);
+      const paymentChange = changesPayment && savedPayment ? {
+        paymentRevision: savedPayment.revision,
+        total_amount: summary.total,
+        currency: summary.currency,
+        paymentParts: newPaymentParts
+      } : undefined;
+      await window.DrRosaApi.updateRecord(recordParam, newRecord, paymentChange);
       showAlert("Unos je azuriran. Otvaram karton pacijenta...", "success", { persist: true });
       setSubmitting(false);
       window.location.href = patientDashboardUrl(patient, { id: recordParam });

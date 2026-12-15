@@ -95,7 +95,7 @@ function formatDate(dateString) {
 }
 
 function isDebt(record) {
-  return ["dugovanje", "delimično"].includes(fold(record.paymentStatus)) || Number(record.amountDue || 0) > 0;
+  return Number(record.amountDue || 0) > 0;
 }
 
 function fold(value) {

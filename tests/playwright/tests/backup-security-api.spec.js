@@ -105,24 +105,11 @@ test("api: director endpoints reject signed tokens for users missing from the da
   const response = await request.get(`${baseURL}/api/director/security/status`, {
     headers: { Authorization: `Bearer ${ghostToken}` }
   });
-  expect(response.status()).toBe(403);
+  expect(response.status()).toBe(401);
 });
 
 test("api: login issues refresh token and failed login increments lockout counter", async ({ request, baseURL }) => {
   const credentials = credentialsFor("staff");
-  const resetPassword = await request.post(`${baseURL}/api/director/security/users/2/reset-password`, {
-    headers: authHeaders("director"),
-    data: { newPassword: credentials.password }
-  });
-  expect(resetPassword.status()).toBe(200);
-  expect(await resetPassword.json()).toEqual({ success: true });
-
-  const unlock = await request.post(`${baseURL}/api/director/security/users/2/unlock`, {
-    headers: authHeaders("director")
-  });
-  expect(unlock.status()).toBe(200);
-  expect(await unlock.json()).toEqual({ success: true });
-
   const badLogin = await request.post(`${baseURL}/api/auth/login`, {
     data: {
       email: credentials.email,

@@ -297,7 +297,10 @@ test('critical write schemas accept expected director and clinical payloads', ()
   assert.equal(doctorWriteSchema.validate({ name: 'Dr Rosa', email: 'rosa@example.com', calendarColor: '#ffffff' }).error, undefined);
   assert.equal(doctorWriteSchema.validate({ name: 'Dr Rosa', email: 'rosa@example.com', calendarColor: 'dc2127', calendarTextColor: '1d1d1d' }).error, undefined);
   assert.equal(codebookWriteSchema.validate({ type: 'procedure', value: 'kontrola', label: 'Kontrola', price: 10 }).error, undefined);
+  assert.ok(dailyCashReportSchema.validate({ date: '2026-08-01' }).error);
   assert.equal(dailyCashReportSchema.validate({
+    reportId: 1,
+    revision: 0,
     date: '2026-08-01',
     shift: 'prepodne',
     lines: [{ itemValue: 'cash', amounts: { EUR: 10 }, notes: { EUR: 'ok' } }]

@@ -90,7 +90,7 @@ test('restored page redirects when browser session was removed while suspended',
 
 test('scheduled absolute deadline warns then redirects without polling',async({page})=>{
   const session=await signIn(page);
-  await pool.query("UPDATE auth_sessions SET created_at=clock_timestamp()-interval '8 hours',expires_at=clock_timestamp()+interval '3 seconds' WHERE id=$1",[session.sessionId]);
+  await pool.query("UPDATE auth_sessions SET expires_at=clock_timestamp()+interval '5 seconds' WHERE id=$1",[session.sessionId]);
   await page.evaluate(()=>window.DrRosaApi.verifySession());
   await expect(page.locator('#drrosa-session-warning')).toBeVisible();
   await expect(page).toHaveURL(/login\.html/);

@@ -87,7 +87,8 @@ test('audit remediation preserves clinical and payment integrity over HTTP and P
     try {
       const result = await call('PUT', `/api/records/${visitId}`, {
         procedure: 'Replacement visit', notes: 'Must roll back', treatments: { '12': { type: 'Replacement', price: 100 } },
-        totalAmount: 100, currency: 'EUR', paymentParts: [{ amount: 30, currency: 'EUR', exchangeRateToRsd: 117 }]
+        totalAmount: 100, currency: 'EUR', paymentRevision: 0,
+        paymentParts: [{ amount: 30, currency: 'EUR', exchangeRateToRsd: 117 }]
       });
       assert.equal(result.status, 500, JSON.stringify(result.data));
       assert.deepEqual(await snapshot(), before);
@@ -109,6 +110,48 @@ test('audit remediation preserves clinical and payment integrity over HTTP and P
     assert.equal(parts.length, 7);
     assert.ok(parts.some(part => part.id === existingId));
   });
+  await t.test('old history dates stay unchanged and new payments survive a stale visit edit', async () => {
+    const id = recordIds[1];
+    await pool.query(
+      "UPDATE payment_parts SET use_actual_payment_date=false, payment_date='2026-10-15' WHERE visit_record_id=$1",
+      [id]
+    );
+    const historyPath = `/api/patients/${patientIds[1]}/payment-history`;
+    const before = (await call('GET', historyPath)).data.items[0].payments;
+    assert.equal(before[0].paymentDate, '2026-10-14');
+    assert.equal(before[0].useActualPaymentDate, false);
+    const newPayment = await call('POST', `/api/records/${id}/payment-parts`, {
+      amount: 10, currency: 'EUR', exchangeRateToRsd: 117, paymentDate: '2026-10-16'
+    });
+    assert.equal(newPayment.status, 201);
+    assert.equal(newPayment.data.payments[1].paymentDate, '2026-10-16');
+    assert.equal(newPayment.data.payments[1].useActualPaymentDate, true);
+
+    const stale = await call('PUT', `/api/records/${id}`, {
+      procedure: 'Audit visit', paymentRevision: 0, totalAmount: 50, currency: 'EUR'
+    });
+    assert.equal(stale.status, 409);
+    const staleClient = await call('PUT', `/api/records/${id}`, {
+      procedure: 'Audit visit', amount: 80, amount_paid: 20, paymentParts: [{ amount: 20 }]
+    });
+    assert.equal(staleClient.status, 409);
+    assert.equal((await call('PUT', `/api/records/${id}`, { procedure: 'Audit visit', notes: 'Updated clinical note' })).status, 200);
+    const after = (await call('GET', historyPath)).data.items[0];
+    assert.equal(after.debt, 70);
+    assert.deepEqual(after.payments[0], before[0]);
+    assert.deepEqual(after.payments[1], newPayment.data.payments[1]);
+    assert.equal((await pool.query('SELECT payment_date::text AS date FROM payment_parts WHERE id=$1', [before[0].id])).rows[0].date, '2026-10-15');
+
+    const accepted = await call('PUT', `/api/records/${id}`, {
+      procedure: 'Audit visit', paymentRevision: 1, totalAmount: 105, currency: 'EUR',
+      paymentParts: [{ amount: 5, currency: 'EUR', exchangeRateToRsd: 117, paymentDate: '2026-10-13' }]
+    });
+    assert.equal(accepted.status, 200);
+    const final = (await call('GET', historyPath)).data.items[0];
+    assert.deepEqual([final.payments[0], final.payments[2]], after.payments);
+    assert.equal(final.payments[1].paymentDate, '2026-10-13');
+    assert.equal(final.debt, 70);
+  });
   await t.test('clinical notes and chart entries reject another patient visit on create and update', async () => {
     const foreignVisitId = recordIds[1];
     const invalidNote = await call('POST', `/api/patients/${patientIds[0]}/clinical-notes`, { title: 'Audit', body: 'Audit', visitRecordId: foreignVisitId });
@@ -127,6 +170,7 @@ test('audit remediation preserves clinical and payment integrity over HTTP and P
     // An integer outside PostgreSQL int range makes the real repository reject.
     assert.equal((await call('GET', '/api/patients/999999999999999/invoices')).status, 500);
     assert.equal((await call('GET', '/api/health')).status, 200);
+    assert.equal((await call('GET', '/api/ready')).data.ready, true);
   });
   await t.test('repository locking works across independent connection pools', async () => {
     const otherPool = createPool(databaseUrl);

@@ -1,3 +1,4 @@
+const { reportReceiptsSql } = require('./report-receipts');
 const {
   execute,
   insertReturningId,
@@ -90,8 +91,8 @@ function createPostgresDirectorAdminRepository(pool) {
       return queryMany(pool, "SELECT value FROM codebook_items WHERE type = 'currency' AND is_active = true ORDER BY sort_order, label");
     },
 
-    activePaymentMethods() {
-      return queryMany(pool, "SELECT value, metadata FROM codebook_items WHERE type = 'payment_method' AND is_active = true");
+    reportPaymentMethods() {
+      return queryMany(pool, "SELECT value, metadata FROM codebook_items WHERE type = 'payment_method' ORDER BY is_active, id");
     },
 
     activeCashReportItems() {
@@ -103,13 +104,14 @@ function createPostgresDirectorAdminRepository(pool) {
     },
 
     async ensureDailyCashReport({ reportDate, shift, userId }) {
-      const existing = await queryOne(pool, 'SELECT * FROM daily_cash_reports WHERE report_date = ? AND shift = ?', [reportDate, shift]);
+      const lookup = 'SELECT *, report_date::text AS report_date FROM daily_cash_reports WHERE report_date = ? AND shift = ?';
+      const existing = await queryOne(pool, lookup, [reportDate, shift]);
       if (existing) return existing;
-      const id = await insertReturningId(pool, `
+      await execute(pool, `
         INSERT INTO daily_cash_reports (report_date, shift, created_by, updated_by)
-        VALUES (?, ?, ?, ?)
+        VALUES (?, ?, ?, ?) ON CONFLICT (report_date, shift) DO NOTHING
       `, [reportDate, shift, userId, userId]);
-      return queryOne(pool, 'SELECT * FROM daily_cash_reports WHERE id = ?', [id]);
+      return queryOne(pool, lookup, [reportDate, shift]);
     },
 
     dailyCashReportLines(reportId) {
@@ -117,16 +119,11 @@ function createPostgresDirectorAdminRepository(pool) {
     },
 
     dailyCashAutoRows({ reportDate, shift }) {
-      const params = [reportDate];
-      const shiftClause = shift ? 'AND vr.shift = ?' : '';
-      if (shift) params.push(shift);
       return queryMany(pool, `
-        SELECT pp.amount, pp.currency, COALESCE(NULLIF(pp.payment_method, ''), 'Gotovina') AS payment_method
-        FROM payment_parts pp
-        JOIN visit_records vr ON vr.id = pp.visit_record_id
-        WHERE vr.visit_date = ?
-          ${shiftClause}
-      `, params);
+        WITH receipts AS (${reportReceiptsSql})
+        SELECT * FROM receipts WHERE receipt_date = ?
+        ${shift ? "AND COALESCE(receipt_shift, 'Smena nepoznata') = ?" : ''}
+      `, shift ? [reportDate, shift] : [reportDate]);
     },
 
     dailyCashDebts({ reportDate, shift }) {
@@ -147,22 +144,23 @@ function createPostgresDirectorAdminRepository(pool) {
       `, shift ? [reportDate, shift] : [reportDate]);
     },
 
-    saveDailyCashReport({ reportId, lines, notes, userId }) {
+    saveDailyCashReport({ reportId, reportDate, shift, revision, lines, notes, userId }) {
       return withTransaction(pool, async (client) => {
-        await execute(client, 'DELETE FROM daily_cash_report_lines WHERE report_id = ?', [reportId]);
+        const updated = await execute(client, `
+          UPDATE daily_cash_reports SET notes = COALESCE(?, notes), updated_by = ?, updated_at = now(), revision = revision + 1
+          WHERE id = ? AND report_date = ? AND shift = ? AND revision = ? AND status <> 'locked'
+        `, [notes, userId, reportId, reportDate, shift, revision]);
+        if (!updated.changes) throw Object.assign(new Error('Kasa je promenjena ili zaključana. Ponovo učitajte izveštaj.'), { status: 409 });
         for (const line of lines) {
           await execute(client, `
             INSERT INTO daily_cash_report_lines (report_id, item_value, item_label, line_type, currency, amount, notes)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(report_id, item_value, currency) DO UPDATE SET
-              item_label = excluded.item_label,
-              line_type = excluded.line_type,
               amount = excluded.amount,
-              notes = excluded.notes,
+              notes = COALESCE(excluded.notes, daily_cash_report_lines.notes),
               updated_at = now()
           `, [reportId, line.itemValue, line.itemLabel, line.lineType, line.currency, line.amount, line.notes]);
         }
-        await execute(client, 'UPDATE daily_cash_reports SET notes = ?, updated_by = ?, updated_at = now() WHERE id = ?', [notes, userId, reportId]);
       });
     },
 

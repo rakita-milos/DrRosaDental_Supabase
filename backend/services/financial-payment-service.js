@@ -10,6 +10,45 @@ function createFinancialPaymentService({
   normalizePaymentPart, calculatePaymentSummary, hydrateVisitRecords,
   serializePaymentHistoryRecord, serializeInvoice, serializeClaim
 }) {
+  async function recordedVisitPayments(records, current, payment, currencyRepository) {
+    const parts = (await records.paymentPartsForRecord(current.id)).map(part => ({
+      amountRsd: Number(part.amount_rsd || 0)
+    }));
+    if (parts.length || money(payment?.amount_paid) <= 0) return { parts, legacyPart: null };
+    // Old visits can have a paid total without any itemized payment rows.
+    const legacyPart = await normalizePaymentPart({
+      amount: payment.amount_paid,
+      currency: payment.currency,
+      paymentDate: current.visit_date
+    }, currencyRepository);
+    legacyPart.useActualPaymentDate = false;
+    return { parts: [legacyPart], legacyPart };
+  }
+
+  async function updateVisitPayment({ records, current, payload, currencyRepository }) {
+    const payment = await records.findPaymentByVisitRecordId(current.id);
+    if (payload.paymentRevision !== Number(payment?.revision || 0)) {
+      throw conflict('Plaćanje je promenjeno. Ponovo otvorite posetu pre izmene naplate.');
+    }
+    const currency = normalizeCurrency(payload.currency ?? payment?.currency ?? 'RSD');
+    const total = payload.totalAmount ?? payload.total_amount ?? roundMoney(money(payment?.amount) + money(payment?.amount_paid));
+    const additions = payload.paymentParts ?? payload.payment_parts ?? [];
+    const newParts = (await Promise.all(additions.map(part => normalizePaymentPart(part, currencyRepository))))
+      .filter(part => part.amount > 0);
+    const { parts, legacyPart } = await recordedVisitPayments(records, current, payment, currencyRepository);
+    const paymentSummary = await calculatePaymentSummary({
+      amount: total,
+      currency,
+      paymentParts: [...parts, ...newParts],
+      paymentStatus: payment?.payment_status
+    }, currencyRepository, { rejectOverpayment: true });
+    const inserts = legacyPart && newParts.length ? [legacyPart, ...newParts] : newParts;
+    await records.savePaymentChange({
+      payment, visitRecordId: current.id, patientId: current.patient_id,
+      paymentParts: inserts, paymentSummary, currency
+    });
+  }
+
   async function appendVisitPayment({ recordId, key, payload }) {
     return withFinancialRequest(pgPool, {
       scope: `visit-payment:${recordId}`, key, payload
@@ -24,32 +63,23 @@ function createFinancialPaymentService({
         if (currentDebt <= 0) throw Object.assign(new Error('Poseta nema dug za dodatnu uplatu.'), { status: 400 });
 
         const currency = normalizeCurrency(payment?.currency || payload.currency || 'RSD');
-        const existingParts = (await records.paymentPartsForRecord(recordId)).map(part => ({
-          amount: Number(part.amount || 0),
-          currency: part.currency || currency,
-          exchangeRateToRsd: Number(part.exchange_rate_to_rsd || 0),
-          amountRsd: Number(part.amount_rsd || 0),
-          paymentMethod: part.payment_method || '',
-          paymentDate: part.payment_date || '',
-          notes: part.notes || ''
-        }));
+        const { parts, legacyPart } = await recordedVisitPayments(records, current, payment, currencyRepository);
         const paymentPart = await normalizePaymentPart({
           ...payload,
-          paymentDate: payload.paymentDate || payload.payment_date || current.visit_date || todayIsoDate()
+          paymentDate: payload.paymentDate || payload.payment_date || todayIsoDate()
         }, currencyRepository);
-        const allParts = [...existingParts, paymentPart];
         const totalAmount = roundMoney(currentDebt + money(payment?.amount_paid || 0));
         const summary = await calculatePaymentSummary({
           amount: totalAmount,
           currency,
-          paymentParts: allParts,
+          paymentParts: [...parts, paymentPart],
           paymentStatus: payment?.payment_status
         }, currencyRepository);
-        await records.appendPaymentPart({
+        await records.savePaymentChange({
           payment,
           visitRecordId: recordId,
           patientId: payment?.patient_id || current.patient_id,
-          paymentPart,
+          paymentParts: legacyPart ? [legacyPart, paymentPart] : [paymentPart],
           paymentSummary: summary,
           currency
         });
@@ -145,7 +175,7 @@ function createFinancialPaymentService({
     });
   }
 
-  return { appendVisitPayment, addInvoicePayment, postEra };
+  return { appendVisitPayment, updateVisitPayment, addInvoicePayment, postEra };
 }
 
 module.exports = { createFinancialPaymentService };

@@ -196,7 +196,8 @@
     });
     document.getElementById("public-booking-form").addEventListener("submit", async event => {
       event.preventDefault();
-      if (!window.DrRosaForms?.validateRequiredTextFields(event.currentTarget)) return;
+      const form = event.currentTarget;
+      if (!window.DrRosaForms?.validateRequiredTextFields(form)) return;
       const slot = document.getElementById("booking-slot").selectedOptions[0];
       const procedure = document.getElementById("booking-procedure").selectedOptions[0];
       const validationError = validateBookingForm();
@@ -212,11 +213,11 @@
         message("Potvrdite da niste robot.", true);
         return;
       }
-      if (event.currentTarget.dataset.drrosaBusy === "1") return;
-      const submitButton = event.currentTarget.querySelector("button[type='submit']");
+      if (form.dataset.drrosaBusy === "1") return;
+      const submitButton = form.querySelector("button[type='submit']");
       const submitText = submitButton?.textContent;
-      event.currentTarget.dataset.drrosaBusy = "1";
-      event.currentTarget.setAttribute("aria-busy", "true");
+      form.dataset.drrosaBusy = "1";
+      form.setAttribute("aria-busy", "true");
       if (submitButton) {
         submitButton.disabled = true;
         submitButton.textContent = "Zakazivanje...";
@@ -236,7 +237,7 @@
           notes: document.getElementById("booking-notes").value,
           turnstileToken: state.captcha.token
         });
-        event.target.reset();
+        form.reset();
         state.captcha.token = "";
         if (state.captcha.required && window.turnstile) window.turnstile.reset();
         document.getElementById("booking-date").value = today();
@@ -245,8 +246,8 @@
       } catch (error) {
         message(error.message || "Termin nije zakazan.", true);
       } finally {
-        delete event.currentTarget.dataset.drrosaBusy;
-        event.currentTarget.removeAttribute("aria-busy");
+        delete form.dataset.drrosaBusy;
+        form.removeAttribute("aria-busy");
         if (submitButton) {
           submitButton.disabled = false;
           submitButton.textContent = submitText;

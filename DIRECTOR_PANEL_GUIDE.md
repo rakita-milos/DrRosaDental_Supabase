@@ -36,6 +36,20 @@ Director panel sadrzi:
 - Google Calendar integraciju
 - backup/security status, audit log, sesije, 2FA i legal export
 
+## Prihod i dugovanja
+
+Kartica **Prihod ovog meseca** prikazuje primljene uplate za posete od početka meseca do danas po vremenu u Beogradu. Iznosi su odvojeni po valuti uplate. Uplata starog duga ulazi u mesec uplate. Za stare zapise bez pouzdanog datuma uplate koristi se datum posete, kao u izveštaju PAZARI.
+
+**Ukupan dug** obuhvata preostala dugovanja iz svih perioda. **Dužnici** broji svaki karton sa pozitivnim dugom samo jednom. Klik na broj otvara Evidenciju sa tim filterom.
+
+U **Finansijskom izveštaju** gornje kartice obuhvataju celu ordinaciju za sve periode. Klik na **Svi pacijenti** ili strelicu otvara abecedni spisak pacijenata sa najmanje jednom evidentiranom posetom. Pored svakog imena vide se broj kartona i preostali dug ili oznaka **Plaćeno**.
+
+Kucanjem dela imena ili prezimena filtriraš listu i tabelu. Za grupni pregled zatvori listu tasterom **Esc**. Za pojedinačni pregled izaberi karton klikom ili strelicama i tasterom **Enter**. Možeš uneti i tačan broj kartona, sa ili bez znaka #.
+
+Filter **Dugovanje** važi i za listu i za tabelu. Ako izabrani karton ne odgovara filteru, tabela je prazna. Dugme **×** uklanja samo izbor pacijenta ili tekst pretrage i zadržava filter dugovanja.
+
+Red **UKUPNO**, Excel i PDF prate sve filtrirane redove, uključujući one do kojih se dolazi skrolovanjem. Iznosi u tabeli su po valuti posete. Procenat naplate je udeo plaćenog u vrednosti svih prikazanih poseta po važećim kursevima. **Poništi filtere** vraća celu tabelu. Kada nema rezultata, izvoz je onemogućen.
+
 ## Administracija Doktora
 
 U sekciji `Doktori` direktor moze da dodaje i menja doktore.

@@ -179,6 +179,7 @@
       totalAmount: Number(row.total_amount ?? row.totalAmount ?? 0),
       currency: row.currency || row.paymentCurrency || "RSD",
       paymentParts: row.paymentParts || row.payment_parts || [],
+      paymentRevision: Number(row.payment_revision ?? 0),
       shift: row.shift || "Prva smena",
       generalTreatments: row.generalTreatments || row.general_treatments || [],
       treatments: row.treatments || {}
@@ -991,7 +992,7 @@
     });
   }
 
-  async function updateRecord(recordId, record) {
+  async function updateRecord(recordId, record, paymentChange) {
     return request(`/records/${recordId}`, {
       method: "PUT",
       body: JSON.stringify({
@@ -1000,12 +1001,7 @@
         status: record.status,
         notes: record.note,
         shift: record.shift,
-        total_amount: record.totalAmount,
-        amount: record.amountDue,
-        amount_paid: record.amountPaid,
-        currency: record.currency,
-        payment_status: record.paymentStatus,
-        paymentParts: record.paymentParts || [],
+        ...paymentChange,
         generalTreatments: record.generalTreatments || [],
         treatments: record.treatments
       })
@@ -1197,9 +1193,29 @@
     }
   }
 
-  window.DrRosaUi = {
-    withActionLock
-  };
+  function fitDropdownToViewport(anchor, list, maxHeight) {
+    const rect = anchor.getBoundingClientRect();
+    const margin = 18; // Space for the gap to the field and the edge of the viewport.
+    const viewportTop = window.visualViewport?.offsetTop ?? 0;
+    const viewportHeight = window.visualViewport?.height ?? window.innerHeight;
+    const above = rect.top - viewportTop - margin;
+    const below = viewportTop + viewportHeight - rect.bottom - margin;
+    const desired = Math.min(maxHeight, list.scrollHeight + 2);
+    const opensAbove = below < desired && above > below;
+    list.classList.toggle("opens-above", opensAbove);
+    list.style.setProperty("--dropdown-height", `${Math.max(0, opensAbove ? above : below)}px`);
+  }
+
+  function revealDropdownOption(list, option) {
+    const listRect = list.getBoundingClientRect();
+    const optionRect = option.getBoundingClientRect();
+    const visibleTop = listRect.top + list.clientTop;
+    const visibleBottom = visibleTop + list.clientHeight;
+    if (optionRect.top < visibleTop) list.scrollTop += optionRect.top - visibleTop;
+    else if (optionRect.bottom > visibleBottom) list.scrollTop += optionRect.bottom - visibleBottom;
+  }
+
+  window.DrRosaUi = { withActionLock, fitDropdownToViewport, revealDropdownOption };
 
   window.DrRosaApi = {
     getPendingInvoicePayment,
@@ -1356,7 +1372,8 @@
   }
 
   function initializeNotifications() {
-    if (window.DrRosaNotificationsStarted || location.pathname.endsWith("/login.html")) return;
+    if (window.DrRosaNotificationsStarted || !getSession()
+      || /\/(login|public-booking)\.html$/.test(location.pathname)) return;
     window.DrRosaNotificationsStarted = true;
     let lastId = Number(localStorage.getItem("drrosa-last-notification-id") || 0);
     const startedAt = Date.now();
@@ -1503,6 +1520,24 @@
       const list = document.createElement("span");
       list.className = "custom-select-list";
       list.setAttribute("role", "listbox");
+      const preserveScroll = select.hasAttribute("data-preserve-scroll");
+      const focusOptions = preserveScroll ? { preventScroll: true } : undefined;
+
+      function fitOpenList() {
+        if (wrap.classList.contains("open")) fitDropdownToViewport(button, list, 400);
+      }
+
+      function focusOption(option) {
+        if (!option) return;
+        option.focus(focusOptions);
+        if (preserveScroll) revealDropdownOption(list, option);
+      }
+
+      if (preserveScroll) {
+        window.addEventListener("scroll", fitOpenList, { passive: true });
+        window.addEventListener("resize", fitOpenList);
+        window.visualViewport?.addEventListener("resize", fitOpenList);
+      }
 
       select.parentNode.insertBefore(wrap, select);
       wrap.appendChild(select);
@@ -1512,22 +1547,22 @@
 
       button.addEventListener("click", event => {
         event.preventDefault();
-        button.scrollIntoView({ block: "center", inline: "nearest" });
+        if (!preserveScroll) button.scrollIntoView({ block: "center", inline: "nearest" });
         syncSelect(select);
         const willOpen = !wrap.classList.contains("open");
         closeAll(willOpen ? wrap : null);
         wrap.classList.toggle("open", willOpen);
         button.setAttribute("aria-expanded", String(willOpen));
         if (willOpen) {
+          if (preserveScroll) fitOpenList();
+          if (select.dataset.searchable === "true") filterSelectOptions(wrap, "");
           requestAnimationFrame(() => {
-            const search = list.querySelector(".custom-select-search-input");
-            if (search) {
-              search.value = "";
-              filterSelectOptions(wrap, "");
-              search.focus();
+            if (!wrap.classList.contains("open")) return;
+            list.querySelector(".custom-select-search-input")?.focus(focusOptions);
+            if (!preserveScroll) {
+              const overflow = list.getBoundingClientRect().bottom - window.innerHeight + 12;
+              if (overflow > 0) window.scrollBy({ top: overflow, behavior: "auto" });
             }
-            const overflow = list.getBoundingClientRect().bottom - window.innerHeight + 12;
-            if (overflow > 0) window.scrollBy({ top: overflow, behavior: "auto" });
           });
         }
       });
@@ -1537,10 +1572,10 @@
         event.preventDefault();
         button.click();
         if (select.dataset.searchable === "true") {
-          list.querySelector(".custom-select-search-input")?.focus();
+          list.querySelector(".custom-select-search-input")?.focus(focusOptions);
           return;
         }
-        list.querySelector('[aria-selected="true"], .custom-select-option:not([aria-disabled="true"])')?.focus();
+        focusOption(list.querySelector('[aria-selected="true"], .custom-select-option:not([aria-disabled="true"])'));
       });
 
       list.addEventListener("click", event => {
@@ -1552,7 +1587,7 @@
         select.dispatchEvent(new Event("change", { bubbles: true }));
         syncSelect(select);
         closeAll();
-        button.focus();
+        button.focus(focusOptions);
       });
 
       list.addEventListener("input", event => {
@@ -1565,12 +1600,12 @@
         if (searchField) {
           if (event.key === "Escape") {
             closeAll();
-            button.focus();
+            button.focus(focusOptions);
             return;
           }
           if (event.key === "ArrowDown") {
             event.preventDefault();
-            visibleOptionButtons(list)[0]?.focus();
+            focusOption(visibleOptionButtons(list)[0]);
             return;
           }
           if (event.key === "Enter") {
@@ -1585,7 +1620,7 @@
         const currentIndex = options.indexOf(document.activeElement);
         if (event.key === "Escape") {
           closeAll();
-          button.focus();
+          button.focus(focusOptions);
           return;
         }
         if (event.key === "Enter" || event.key === " ") {
@@ -1598,7 +1633,7 @@
         const nextIndex = event.key === "ArrowDown"
           ? Math.min(options.length - 1, currentIndex + 1)
           : Math.max(0, currentIndex - 1);
-        options[nextIndex]?.focus();
+        focusOption(options[nextIndex]);
       });
 
       select.addEventListener("change", () => syncSelect(select));

@@ -149,14 +149,15 @@ const treatmentSchema = Joi.object({
 });
 
 const paymentPartSchema = Joi.object({
+  receiptShift: optionalText(80).optional(),
   amount: Joi.number().min(0).required(),
   currency: optionalText(10).optional(),
   exchangeRateToRsd: Joi.number().min(0).optional().allow(null),
   exchange_rate_to_rsd: Joi.number().min(0).optional().allow(null),
   paymentMethod: optionalText(80).optional(),
   payment_method: optionalText(80).optional(),
-  paymentDate: optionalText(20).optional(),
-  payment_date: optionalText(20).optional(),
+  paymentDate: paymentDate.allow('', null),
+  payment_date: paymentDate.allow('', null),
   notes: optionalText(1000).optional()
 });
 
@@ -328,6 +329,7 @@ const documentUpdateSchema = Joi.object({
 // persisted visit before allowing the update; newly introduced labels remain FDI.
 const legacyTreatmentSchema = treatmentSchema.keys({ tooth: optionalText(20), toothNumber: optionalText(20) });
 const recordUpdateSchema = recordCreateSchema.fork(['patient_id', 'doctor_id', 'visit_date'], schema => schema.optional()).keys({
+  paymentRevision: Joi.number().integer().min(0).optional(),
   treatments: Joi.alternatives().try(
     Joi.array().items(legacyTreatmentSchema.or('tooth', 'toothNumber')),
     Joi.object().pattern(/^.*$/s, Joi.alternatives().try(legacyTreatmentSchema, Joi.array().items(legacyTreatmentSchema)))
@@ -400,8 +402,10 @@ const codebookWriteSchema = Joi.object({
 });
 
 const dailyCashReportSchema = Joi.object({
-  date: requiredText(20).optional(),
-  reportDate: requiredText(20).optional(),
+  reportId: Joi.number().integer().positive().required(),
+  revision: Joi.number().integer().min(0).required(),
+  date: paymentDate.optional(),
+  reportDate: paymentDate.optional(),
   shift: optionalText(80).optional(),
   notes: optionalText(2000).optional(),
   lines: Joi.array().items(Joi.object({

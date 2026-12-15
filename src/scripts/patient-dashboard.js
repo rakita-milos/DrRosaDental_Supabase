@@ -249,7 +249,7 @@ function renderVisitPaymentHistoryItems(items) {
       const rate = paymentExchangeRate(part);
       rows.push(`
         <tr class="${index === 0 ? "payment-history-visit-row" : "payment-history-part-row"}">
-          <td>${index === 0 ? escapeHtml(formatDate(item.visitDate)) : ""}</td>
+          <td>${part.useActualPaymentDate ? escapeHtml(formatDate(part.paymentDate)) : index === 0 ? escapeHtml(formatDate(item.visitDate)) : ""}</td>
           <td>${escapeHtml(formatMoney(part.amount, currency))}</td>
           <td>${escapeHtml(currency)}</td>
           <td>${rate > 0 ? escapeHtml(rate.toFixed(2)) : "-"}</td>
@@ -1480,8 +1480,6 @@ function renderInsuranceClaims(claims) {
       <td>${formatMoney(claim.requestedAmount)}</td>
       <td>${claim.eob ? `${formatMoney(claim.paidAmount)}<br><small>${escapeHtml(labelFromMap(statusLabels, claim.eraStatus) || "Obračun")}</small>` : escapeHtml(claim.denialReason || claim.eligibilityNotes || "-")}</td>
       <td>
-        <button class="secondary-btn claim-eligibility-btn" type="button" data-claim-id="${claim.id}">Proveri podobnost</button>
-        <button class="secondary-btn claim-submit-btn" type="button" data-claim-id="${claim.id}">Posalji zahtev</button>
         <button class="secondary-btn claim-era-btn" type="button" data-claim-id="${claim.id}" data-amount="${claim.approvedAmount || claim.requestedAmount || 0}">Proknjizi obračun</button>
       </td>
     </tr>
@@ -1725,7 +1723,6 @@ async function initializeAdvancedWorkflows(patientId) {
   }
 
   renderInvoiceDraft();
-  await Promise.all([refreshInvoices(), refreshClaims()]);
 
   document.getElementById("add-invoice-item-btn").addEventListener("click", () => {
     const item = readInvoiceItemForm();
@@ -1838,29 +1835,20 @@ async function initializeAdvancedWorkflows(patientId) {
   });
 
   document.getElementById("insurance-claims-body").addEventListener("click", async event => {
-    const eligibilityButton = event.target.closest(".claim-eligibility-btn");
-    const submitButton = event.target.closest(".claim-submit-btn");
     const eraButton = event.target.closest(".claim-era-btn");
+    if (!eraButton) return;
     try {
-      if (eligibilityButton) {
-        await window.DrRosaApi.checkInsuranceEligibility(eligibilityButton.dataset.claimId);
-        setMessage("insurance-message", "Podobnost je proverena.");
-      }
-      if (submitButton) {
-        await window.DrRosaApi.submitInsuranceClaim(submitButton.dataset.claimId);
-        setMessage("insurance-message", "Zahtev je poslat u red za obradu.");
-      }
-      if (eraButton) {
-        const amount = Number(eraButton.dataset.amount || 0);
-        await window.DrRosaApi.postInsuranceEra(eraButton.dataset.claimId, { paidAmount: amount, approvedAmount: amount });
-        await refreshInvoices();
-        setMessage("insurance-message", "Obračun je proknjizen u karticu.");
-      }
+      const amount = Number(eraButton.dataset.amount || 0);
+      await window.DrRosaApi.postInsuranceEra(eraButton.dataset.claimId, { paidAmount: amount, approvedAmount: amount });
+      await refreshInvoices();
+      setMessage("insurance-message", "Obračun je proknjizen u karticu.");
       await refreshClaims();
     } catch (error) {
       setMessage("insurance-message", error.message || "Akcija nad zahtevom nije uspela.", true);
     }
   });
+
+  await Promise.all([refreshInvoices(), refreshClaims()]);
 }
 
 async function initializeClinicalSection(patientDetails, patientRecords, appointments = []) {
