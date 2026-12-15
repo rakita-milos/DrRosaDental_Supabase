@@ -89,8 +89,15 @@ class AllRecordsPage {
   async expectSearchablePatientDropdown(name) {
     await this.searchAndSelectPatient(name);
     await expect(this.tableBody).toContainText(name);
-    await this.patientSelectWrap.locator(".custom-select-button").click();
-    await this.patientSelectWrap.locator(".custom-select-search-input").fill("zzzzzz-no-patient");
+    // Type before the next frame to catch a deferred reset of the search field.
+    await this.patientSelectWrap.evaluate(wrap => {
+      wrap.querySelector(".custom-select-button").click();
+      const search = wrap.querySelector(".custom-select-search-input");
+      search.value = "zzzzzz-no-patient";
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+      return new Promise(resolve => requestAnimationFrame(() => resolve()));
+    });
+    await expect(this.patientSelectWrap.locator(".custom-select-search-input")).toHaveValue("zzzzzz-no-patient");
     await expect(this.patientSelectWrap.locator(".custom-select-empty")).toBeVisible();
     await this.page.keyboard.press("Escape");
   }

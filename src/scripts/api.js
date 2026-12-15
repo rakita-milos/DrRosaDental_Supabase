@@ -1555,14 +1555,10 @@
         button.setAttribute("aria-expanded", String(willOpen));
         if (willOpen) {
           if (preserveScroll) fitOpenList();
+          if (select.dataset.searchable === "true") filterSelectOptions(wrap, "");
           requestAnimationFrame(() => {
             if (!wrap.classList.contains("open")) return;
-            const search = list.querySelector(".custom-select-search-input");
-            if (search) {
-              search.value = "";
-              filterSelectOptions(wrap, "");
-              search.focus(focusOptions);
-            }
+            list.querySelector(".custom-select-search-input")?.focus(focusOptions);
             if (!preserveScroll) {
               const overflow = list.getBoundingClientRect().bottom - window.innerHeight + 12;
               if (overflow > 0) window.scrollBy({ top: overflow, behavior: "auto" });
